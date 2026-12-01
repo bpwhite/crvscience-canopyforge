@@ -26,6 +26,7 @@ use canopyforge::scorecard::{
     evaluate_century_restoration_scorecard, export_century_scorecard_files,
     format_century_scorecard_csv, CenturyRestorationScorecard,
 };
+use canopyforge::{compute_watershed_carbon_audit, format_watershed_carbon_csv};
 use canopyforge::strategies::{
     evaluate_and_apply_action, BudgetLedger, CompatibilityOutcome, RemediationAction,
 };
@@ -400,5 +401,83 @@ fn century_scorecard_is_deterministic_for_identical_seed() {
     for (ra, rb) in a.scenarios.iter().zip(b.scenarios.iter()) {
         assert!((ra.final_eri - rb.final_eri).abs() < 1e-6);
         assert!((ra.final_burn_risk - rb.final_burn_risk).abs() < 1e-6);
+        assert!((ra.final_co2e_tonnes - rb.final_co2e_tonnes).abs() < 1e-6);
     }
+}
+
+#[test]
+fn old_growth_carbon_exceeds_clearcut_and_bda_builds_riparian_refugia() {
+    let mut rng = ChaCha8Rng::seed_from_u64(2026);
+    let mut tiles = build_initial_watershed(&mut rng);
+    let initial_audit = compute_watershed_carbon_audit(&tiles);
+    let og = initial_audit
+        .by_ecotype
+        .iter()
+        .find(|e| e.ecotype_code == "OGC")
+        .expect("OGC ecotype summary");
+    let clr = initial_audit
+        .by_ecotype
+        .iter()
+        .find(|e| e.ecotype_code == "CLR")
+        .expect("CLR ecotype summary");
+    assert!(og.mean_carbon_mg_ha > clr.mean_carbon_mg_ha * 2.0);
+    assert!(initial_audit.total_co2e_tonnes > 0.0);
+
+    for t in &mut tiles {
+        if t.ecotype == Ecotype::RiparianSalmonCreek {
+            let _ = evaluate_and_apply_action(
+                RemediationAction::InstallBdaAndLwd,
+                t,
+                Season::Spring,
+                1.2,
+                false,
+            );
+            let _ = evaluate_and_apply_action(
+                RemediationAction::InstallBdaAndLwd,
+                t,
+                Season::Spring,
+                1.2,
+                false,
+            );
+        }
+    }
+    let post_bda = compute_watershed_carbon_audit(&tiles);
+    assert!(post_bda.riparian_refugia_pct > initial_audit.riparian_refugia_pct);
+    assert!(post_bda.riparian_refugia_pct >= 90.0);
+
+    let csv = format_watershed_carbon_csv(&post_bda);
+    assert!(csv.contains("BASIN_TOTAL,ALL,256 ha PNW Watershed"));
+    assert_eq!(csv.lines().count(), 7);
+}
+
+#[test]
+fn active_stewardship_builds_more_fire_resilient_carbon_than_passive() {
+    let sc = evaluate_century_restoration_scorecard(2026, 30);
+    let passive = &sc.scenarios[0];
+    let active = &sc.scenarios[1];
+    assert!(active.final_co2e_tonnes > passive.final_co2e_tonnes);
+    assert!(active.fire_resilient_carbon_pct > passive.fire_resilient_carbon_pct);
+    assert!(active.riparian_refugia_pct > passive.riparian_refugia_pct);
+    assert!(sc.carbon_gain_active_vs_passive_tco2e > 0.0);
+
+    let csv = format_century_scorecard_csv(&sc);
+    assert!(csv.contains("final_co2e_tonnes,fire_resilient_carbon_pct,riparian_refugia_pct"));
+}
+
+#[test]
+fn palette_exports_carbon_refugia_csv() {
+    let mut app = CanopyForgeApp::new_simulation(2026, None);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "canopyforge_carbon_palette_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    app.export_dir_input = tmp_dir.display().to_string();
+    app.execute_palette_action(CanopyPaletteAction::ExportCarbonRefugiaCsv);
+    let csv_path = tmp_dir.join("canopyforge_carbon_refugia.csv");
+    assert!(csv_path.exists());
+    let content = std::fs::read_to_string(&csv_path).expect("read carbon csv");
+    assert!(content.contains("BASIN_TOTAL"));
+    assert!(content.contains("ECOTYPE,OGC"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

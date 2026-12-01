@@ -34,6 +34,14 @@ pub enum Ecotype {
 }
 
 impl Ecotype {
+    pub const ALL: [Self; 5] = [
+        Self::OldGrowthCore,
+        Self::DenseSecondGrowth,
+        Self::RiparianSalmonCreek,
+        Self::DegradedClearcutEdge,
+        Self::UplandMeadowRidge,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OldGrowthCore => "Remnant Old-Growth Core",
@@ -267,6 +275,173 @@ impl TileState {
         };
         (raw * 100.0).clamp(0.0, 100.0)
     }
+
+    /// Returns `(live_biomass_mg_ha, deadwood_lwd_mg_ha, soil_mycorrhizal_mg_ha)` carbon pools
+    /// calibrated to PNW Coast Range forest carbon stocks (`Mg C/ha`).
+    pub fn carbon_pool_breakdown_mg_per_ha(&self) -> (f32, f32, f32) {
+        let burn_char_loss = (1.0 - self.recent_burn_scar * 0.25).clamp(0.55, 1.0);
+        let live_scale = match self.ecotype {
+            Ecotype::OldGrowthCore => 360.0,
+            Ecotype::DenseSecondGrowth => 235.0,
+            Ecotype::RiparianSalmonCreek => 185.0,
+            Ecotype::UplandMeadowRidge => 170.0,
+            Ecotype::DegradedClearcutEdge => 145.0,
+        };
+        let live = (self.canopy_biomass * 0.62 + self.old_growth_maturity * 0.30 + self.native_understory * 0.08)
+            * live_scale
+            * burn_char_loss;
+        let deadwood = (self.snag_cavity_density * 68.0
+            + self.bda_lwd_level * 54.0
+            + self.old_growth_maturity * 28.0)
+            * burn_char_loss;
+        let soil = (62.0 + self.mycorrhizal_index * 95.0 + self.soil_moisture * 38.0)
+            * (1.0 - self.recent_burn_scar * 0.12);
+        (live.max(0.0), deadwood.max(0.0), soil.max(0.0))
+    }
+
+    /// Total sector carbon density (`Mg C/ha`) across live vegetation, deadwood/LWD, and forest soil.
+    pub fn carbon_stock_mg_per_ha(&self) -> f32 {
+        let (live, deadwood, soil) = self.carbon_pool_breakdown_mg_per_ha();
+        live + deadwood + soil
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcotypeCarbonSummary {
+    pub ecotype_code: String,
+    pub ecotype_label: String,
+    pub sector_count: usize,
+    pub mean_carbon_mg_ha: f32,
+    pub total_carbon_mg: f32,
+    pub mean_burn_risk: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatershedCarbonAudit {
+    pub sector_count: usize,
+    pub total_carbon_mg: f32,
+    pub total_co2e_tonnes: f64,
+    pub mean_carbon_mg_ha: f32,
+    pub live_biomass_mg: f32,
+    pub deadwood_lwd_mg: f32,
+    pub soil_mycorrhizal_mg: f32,
+    pub fire_resilient_carbon_mg: f32,
+    pub fire_resilient_carbon_pct: f32,
+    pub riparian_sector_count: usize,
+    pub riparian_refugia_count: usize,
+    pub riparian_refugia_pct: f32,
+    pub by_ecotype: Vec<EcotypeCarbonSummary>,
+}
+
+/// Computes basin-wide carbon pools (`Mg C` and `tCO2e`), fire-resilient carbon fraction
+/// (sectors with `burn_risk < 0.35`), and riparian cold-pool refugia coverage (`bda_lwd >= 0.45` &
+/// `soil_moisture >= 0.65`).
+pub fn compute_watershed_carbon_audit(tiles: &[TileState]) -> WatershedCarbonAudit {
+    const CO2_PER_C: f64 = 44.0 / 12.0;
+    let mut live_sum = 0.0_f32;
+    let mut dead_sum = 0.0_f32;
+    let mut soil_sum = 0.0_f32;
+    let mut fire_resilient = 0.0_f32;
+    let mut riparian_count = 0_usize;
+    let mut riparian_refugia = 0_usize;
+
+    for t in tiles {
+        let (live, dead, soil) = t.carbon_pool_breakdown_mg_per_ha();
+        let total = live + dead + soil;
+        live_sum += live;
+        dead_sum += dead;
+        soil_sum += soil;
+        if t.burn_risk < 0.35 {
+            fire_resilient += total;
+        }
+        if t.ecotype == Ecotype::RiparianSalmonCreek {
+            riparian_count += 1;
+            if t.bda_lwd_level >= 0.45 && t.soil_moisture >= 0.65 {
+                riparian_refugia += 1;
+            }
+        }
+    }
+
+    let total_carbon_mg = live_sum + dead_sum + soil_sum;
+    let n = tiles.len().max(1) as f32;
+    let fire_resilient_carbon_pct = if total_carbon_mg > 0.0 {
+        (fire_resilient / total_carbon_mg) * 100.0
+    } else {
+        0.0
+    };
+    let riparian_refugia_pct = if riparian_count > 0 {
+        (riparian_refugia as f32 / riparian_count as f32) * 100.0
+    } else {
+        0.0
+    };
+
+    let by_ecotype = Ecotype::ALL
+        .into_iter()
+        .map(|eco| {
+            let mut count = 0_usize;
+            let mut c_sum = 0.0_f32;
+            let mut b_sum = 0.0_f32;
+            for t in tiles.iter().filter(|t| t.ecotype == eco) {
+                count += 1;
+                c_sum += t.carbon_stock_mg_per_ha();
+                b_sum += t.burn_risk;
+            }
+            let denom = count.max(1) as f32;
+            EcotypeCarbonSummary {
+                ecotype_code: eco.short_code().to_string(),
+                ecotype_label: eco.label().to_string(),
+                sector_count: count,
+                mean_carbon_mg_ha: if count > 0 { c_sum / denom } else { 0.0 },
+                total_carbon_mg: c_sum,
+                mean_burn_risk: if count > 0 { b_sum / denom } else { 0.0 },
+            }
+        })
+        .collect();
+
+    WatershedCarbonAudit {
+        sector_count: tiles.len(),
+        total_carbon_mg,
+        total_co2e_tonnes: (total_carbon_mg as f64) * CO2_PER_C,
+        mean_carbon_mg_ha: total_carbon_mg / n,
+        live_biomass_mg: live_sum,
+        deadwood_lwd_mg: dead_sum,
+        soil_mycorrhizal_mg: soil_sum,
+        fire_resilient_carbon_mg: fire_resilient,
+        fire_resilient_carbon_pct,
+        riparian_sector_count: riparian_count,
+        riparian_refugia_count: riparian_refugia,
+        riparian_refugia_pct,
+        by_ecotype,
+    }
+}
+
+/// Formats a [`WatershedCarbonAudit`] as an RFC 4180 CSV summary across basin totals and all 5 ecotypes.
+pub fn format_watershed_carbon_csv(audit: &WatershedCarbonAudit) -> String {
+    let mut out = String::from(
+        "row_kind,ecotype_code,ecotype_label,sectors,mean_carbon_mg_ha,total_carbon_mg,total_co2e_tonnes,fire_resilient_pct,riparian_refugia_pct,mean_burn_risk\n",
+    );
+    out.push_str(&format!(
+        "BASIN_TOTAL,ALL,256 ha PNW Watershed,{},{:.2},{:.2},{:.2},{:.2},{:.2},\n",
+        audit.sector_count,
+        audit.mean_carbon_mg_ha,
+        audit.total_carbon_mg,
+        audit.total_co2e_tonnes,
+        audit.fire_resilient_carbon_pct,
+        audit.riparian_refugia_pct
+    ));
+    for row in &audit.by_ecotype {
+        out.push_str(&format!(
+            "ECOTYPE,{},\"{}\",{},{:.2},{:.2},{:.2},,,{:.4}\n",
+            row.ecotype_code,
+            row.ecotype_label.replace('"', "\"\""),
+            row.sector_count,
+            row.mean_carbon_mg_ha,
+            row.total_carbon_mg,
+            (row.total_carbon_mg as f64) * (44.0 / 12.0),
+            row.mean_burn_risk
+        ));
+    }
+    out
 }
 
 pub fn build_initial_watershed(rng: &mut ChaCha8Rng) -> Vec<TileState> {

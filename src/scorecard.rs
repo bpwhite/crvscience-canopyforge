@@ -20,7 +20,8 @@ use crate::agents::{
     step_crews_and_drones, step_wildlife_populations, WildlifeSpecies,
 };
 use crate::ecology::{
-    build_initial_watershed, step_watershed_ecology, ClimateRegime, TileState, DAYS_PER_YEAR,
+    build_initial_watershed, compute_watershed_carbon_audit, step_watershed_ecology,
+    ClimateRegime, TileState, DAYS_PER_YEAR,
 };
 use crate::strategies::{BudgetLedger, StrategyPortfolio};
 use rand::SeedableRng;
@@ -74,6 +75,10 @@ pub struct WatershedScenarioResult {
     pub final_old_growth_maturity: f32,
     pub owl_habitat_index: f32,
     pub coho_salmon_count: f32,
+    pub final_carbon_mg: f32,
+    pub final_co2e_tonnes: f64,
+    pub fire_resilient_carbon_pct: f32,
+    pub riparian_refugia_pct: f32,
     pub cumulative_grant_usd: f64,
     pub decadal_eri_trajectory: Vec<f32>,
 }
@@ -85,6 +90,7 @@ pub struct CenturyRestorationScorecard {
     pub horizon_years: u32,
     pub eri_advantage_active_vs_passive: f32,
     pub burn_risk_reduction_active_vs_passive: f32,
+    pub carbon_gain_active_vs_passive_tco2e: f64,
     pub scenarios: Vec<WatershedScenarioResult>,
 }
 
@@ -192,6 +198,7 @@ fn run_single_watershed_scenario(
         .find(|p| p.species == WildlifeSpecies::OregonCoastCohoSalmon)
         .map(|p| p.count)
         .unwrap_or(0.0);
+    let carbon_audit = compute_watershed_carbon_audit(&tiles);
 
     WatershedScenarioResult {
         scenario_code: kind.code().to_string(),
@@ -206,6 +213,10 @@ fn run_single_watershed_scenario(
         final_old_growth_maturity: (final_old_growth_maturity * 10000.0).round() / 10000.0,
         owl_habitat_index: (owl_habitat_index * 100.0).round() / 100.0,
         coho_salmon_count: (coho_salmon_count * 100.0).round() / 100.0,
+        final_carbon_mg: (carbon_audit.total_carbon_mg * 10.0).round() / 10.0,
+        final_co2e_tonnes: carbon_audit.total_co2e_tonnes.round(),
+        fire_resilient_carbon_pct: (carbon_audit.fire_resilient_carbon_pct * 100.0).round() / 100.0,
+        riparian_refugia_pct: (carbon_audit.riparian_refugia_pct * 100.0).round() / 100.0,
         cumulative_grant_usd: cumulative_grant_usd.round(),
         decadal_eri_trajectory: decadal_eri,
     }
@@ -238,6 +249,14 @@ pub fn evaluate_century_restoration_scorecard(
         .get(1)
         .map(|s| s.final_burn_risk)
         .unwrap_or(passive_burn);
+    let passive_co2e = scenarios
+        .first()
+        .map(|s| s.final_co2e_tonnes)
+        .unwrap_or(0.0);
+    let active_co2e = scenarios
+        .get(1)
+        .map(|s| s.final_co2e_tonnes)
+        .unwrap_or(passive_co2e);
 
     CenturyRestorationScorecard {
         schema_version: "canopyforge_century_scorecard_v1".to_string(),
@@ -246,6 +265,7 @@ pub fn evaluate_century_restoration_scorecard(
         eri_advantage_active_vs_passive: ((active_eri - passive_eri) * 100.0).round() / 100.0,
         burn_risk_reduction_active_vs_passive: ((passive_burn - active_burn) * 10000.0).round()
             / 10000.0,
+        carbon_gain_active_vs_passive_tco2e: (active_co2e - passive_co2e).round(),
         scenarios,
     }
 }
@@ -261,7 +281,7 @@ pub fn csv_escape(field: &str) -> String {
 /// Formats a [`CenturyRestorationScorecard`] as an RFC 4180 CSV scorecard table.
 pub fn format_century_scorecard_csv(scorecard: &CenturyRestorationScorecard) -> String {
     let mut out = String::from(
-        "scenario_code,scenario_label,seed,horizon_years,initial_eri,final_eri,eri_delta,final_wildlife_score,final_burn_risk,final_invasive_cover,final_old_growth_maturity,owl_habitat_index,coho_salmon_count,cumulative_grant_usd,decadal_eri_trajectory\n",
+        "scenario_code,scenario_label,seed,horizon_years,initial_eri,final_eri,eri_delta,final_wildlife_score,final_burn_risk,final_invasive_cover,final_old_growth_maturity,owl_habitat_index,coho_salmon_count,final_carbon_mg,final_co2e_tonnes,fire_resilient_carbon_pct,riparian_refugia_pct,cumulative_grant_usd,decadal_eri_trajectory\n",
     );
     for s in &scorecard.scenarios {
         let traj = s
@@ -271,7 +291,7 @@ pub fn format_century_scorecard_csv(scorecard: &CenturyRestorationScorecard) -> 
             .collect::<Vec<_>>()
             .join(";");
         out.push_str(&format!(
-            "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.4},{:.2},{:.2},{:.0},{}\n",
+            "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.4},{:.2},{:.2},{:.1},{:.0},{:.2},{:.2},{:.0},{}\n",
             csv_escape(&s.scenario_code),
             csv_escape(&s.scenario_label),
             scorecard.seed,
@@ -285,6 +305,10 @@ pub fn format_century_scorecard_csv(scorecard: &CenturyRestorationScorecard) -> 
             s.final_old_growth_maturity,
             s.owl_habitat_index,
             s.coho_salmon_count,
+            s.final_carbon_mg,
+            s.final_co2e_tonnes,
+            s.fire_resilient_carbon_pct,
+            s.riparian_refugia_pct,
             s.cumulative_grant_usd,
             csv_escape(&traj),
         ));

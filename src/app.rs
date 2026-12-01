@@ -23,8 +23,9 @@ use crate::agents::{
 };
 use crate::camera::{CameraPreset, IsometricZoomCamera};
 use crate::ecology::{
-    build_initial_watershed, compute_current_vpd_kpa, step_watershed_ecology, ClimateRegime,
-    Ecotype, Season, TileState, DAYS_PER_YEAR, GRID_SIZE,
+    build_initial_watershed, compute_current_vpd_kpa, compute_watershed_carbon_audit,
+    format_watershed_carbon_csv, step_watershed_ecology, ClimateRegime, Ecotype, Season,
+    TileState, DAYS_PER_YEAR, GRID_SIZE,
 };
 use crate::models_3d::{
     build_static_watershed_meshes, compose_watershed_scene_meshes, overlay_legend_color, MapOverlay,
@@ -59,6 +60,7 @@ pub enum CanopyPaletteAction {
     TogglePause,
     ToggleAuditModal,
     ExportCenturyScorecard,
+    ExportCarbonRefugiaCsv,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -572,6 +574,34 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_carbon_refugia_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Carbon audit export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_carbon_audit(&self.tiles);
+        let csv_path = std::path::Path::new(dir).join("canopyforge_carbon_refugia.csv");
+        let csv = format_watershed_carbon_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Carbon & Refugia CSV ({:.0} tCO2e, {:.1}% fire-resilient) -> {}",
+                    audit.total_co2e_tonnes,
+                    audit.fire_resilient_carbon_pct,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Carbon CSV export error: {err}");
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -598,6 +628,7 @@ impl CanopyForgeApp {
             ("Camera: Follow Wildlife Understory (4)", "Views", CanopyPaletteAction::CameraPreset(CameraPreset::FollowWildlifeUnderstoryCam)),
             ("Simulation: Play / Pause (Space)", "Simulation", CanopyPaletteAction::TogglePause),
             ("Audit: Open Annual Audit & History Summary", "Audit", CanopyPaletteAction::ToggleAuditModal),
+            ("Audit: Export Carbon & Fire-Refugia Budget (CSV)", "Audit", CanopyPaletteAction::ExportCarbonRefugiaCsv),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -659,6 +690,9 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportCenturyScorecard => {
                 self.export_century_scorecard_to_dir();
+            }
+            CanopyPaletteAction::ExportCarbonRefugiaCsv => {
+                self.export_carbon_refugia_csv_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -1203,6 +1237,11 @@ impl CanopyForgeApp {
                         ui.label(format!("Soil Moisture: {:.0}%", t.soil_moisture * 100.0));
                         ui.label(format!("Burn Risk: {:.0}%", t.burn_risk * 100.0));
                         ui.label(format!(
+                            "Carbon Stock: {:.1} Mg C/ha ({:.0} tCO2e)",
+                            t.carbon_stock_mg_per_ha(),
+                            (t.carbon_stock_mg_per_ha() as f64) * (44.0 / 12.0)
+                        ));
+                        ui.label(format!(
                             "Invasive Cover: {:.0}% ({})",
                             t.invasive_cover * 100.0,
                             t.dominant_invasive().label()
@@ -1705,16 +1744,51 @@ impl CanopyForgeApp {
                         });
                     }
                     ui.separator();
-                    if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
-                        self.export_century_scorecard_to_dir();
-                    }
+                    let carbon_audit = compute_watershed_carbon_audit(&self.tiles);
+                    ui.strong(format!(
+                        "256 ha Carbon & Refugia Budget: {:.0} Mg C ({:.0} tCO2e) | Fire-Resilient {:.1}% | Riparian Refugia {:.1}%",
+                        carbon_audit.total_carbon_mg,
+                        carbon_audit.total_co2e_tonnes,
+                        carbon_audit.fire_resilient_carbon_pct,
+                        carbon_audit.riparian_refugia_pct
+                    ));
+                    ui.small(format!(
+                        "Pools: Live {:.0} Mg C | Deadwood/LWD {:.0} Mg C | Soil/Mycorrhizal {:.0} Mg C",
+                        carbon_audit.live_biomass_mg,
+                        carbon_audit.deadwood_lwd_mg,
+                        carbon_audit.soil_mycorrhizal_mg
+                    ));
+                    egui::Grid::new("carbon_ecotype_grid").striped(true).show(ui, |ui| {
+                        ui.strong("Ecotype");
+                        ui.strong("Sectors");
+                        ui.strong("Mean Mg C/ha");
+                        ui.strong("Mean Burn Risk");
+                        ui.end_row();
+                        for row in &carbon_audit.by_ecotype {
+                            ui.small(&row.ecotype_label);
+                            ui.small(format!("{}", row.sector_count));
+                            ui.small(format!("{:.1}", row.mean_carbon_mg_ha));
+                            ui.small(format!("{:.1}%", row.mean_burn_risk * 100.0));
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
+                            self.export_century_scorecard_to_dir();
+                        }
+                        if ui.button("Export Carbon & Refugia CSV").clicked() {
+                            self.export_carbon_refugia_csv_to_dir();
+                        }
+                    });
                     if let Some(sc) = &self.last_scorecard {
                         ui.small(format!(
-                            "Last Scorecard ({}-yr, seed {}): Active vs Passive ERI {:+.2}, Burn Risk reduction {:+.4}",
+                            "Last Scorecard ({}-yr, seed {}): Active vs Passive ERI {:+.2}, Burn Risk reduction {:+.4}, Carbon {:+.0} tCO2e",
                             sc.horizon_years,
                             sc.seed,
                             sc.eri_advantage_active_vs_passive,
-                            sc.burn_risk_reduction_active_vs_passive
+                            sc.burn_risk_reduction_active_vs_passive,
+                            sc.carbon_gain_active_vs_passive_tco2e
                         ));
                     }
                 });

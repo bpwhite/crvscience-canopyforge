@@ -17,7 +17,9 @@
 #![deny(unsafe_code)]
 
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
-use canopyforge::export_century_scorecard_files;
+use canopyforge::{
+    compute_watershed_carbon_audit, export_century_scorecard_files, format_watershed_carbon_csv,
+};
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -66,6 +68,8 @@ enum Commands {
         years: u32,
         #[arg(long)]
         export_json: Option<String>,
+        #[arg(long)]
+        export_carbon_csv: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -113,17 +117,25 @@ fn main() -> eframe::Result<()> {
                 Box::new(move |cc| Ok(Box::new(CanopyForgeApp::init_with_eframe(cc, seed)))),
             )
         }
-        Commands::Simulate { years, export_json } => {
+        Commands::Simulate {
+            years,
+            export_json,
+            export_carbon_csv,
+        } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
             let target_year = 1 + years;
             while app.ledger.current_year < target_year {
                 app.step_simulation(0.1);
             }
+            let carbon_audit = compute_watershed_carbon_audit(&app.tiles);
             println!(
-                "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Next Grant: ${:.0}",
+                "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Carbon: {:.0} tCO2e ({:.1}% fire-resilient, {:.1}% riparian refugia) | Next Grant: ${:.0}",
                 years,
                 app.ecological_recovery_index(),
+                carbon_audit.total_co2e_tonnes,
+                carbon_audit.fire_resilient_carbon_pct,
+                carbon_audit.riparian_refugia_pct,
                 app.ledger.annual_grant
             );
             for pop in &app.populations {
@@ -143,27 +155,38 @@ fn main() -> eframe::Result<()> {
                     println!("Exported JSON save snapshot to {}", out_path);
                 }
             }
+            if let Some(csv_path) = export_carbon_csv {
+                let csv = format_watershed_carbon_csv(&carbon_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Carbon CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!("Exported Carbon & Refugia CSV to {}", csv_path.display());
+            }
             Ok(())
         }
         Commands::Scorecard { years, out_dir } => {
             match export_century_scorecard_files(&out_dir, cli.seed, years) {
                 Ok((jp, cp, sc)) => {
                     println!(
-                        "Completed {}-year watershed scorecard (seed {}): Active vs Passive ERI delta {:+.2}, Burn Risk delta {:+.4}",
+                        "Completed {}-year watershed scorecard (seed {}): Active vs Passive ERI delta {:+.2}, Burn Risk delta {:+.4}, Carbon {:+.0} tCO2e",
                         sc.horizon_years,
                         sc.seed,
                         sc.eri_advantage_active_vs_passive,
-                        sc.burn_risk_reduction_active_vs_passive
+                        sc.burn_risk_reduction_active_vs_passive,
+                        sc.carbon_gain_active_vs_passive_tco2e
                     );
                     for row in &sc.scenarios {
                         println!(
-                            "  - {:<38} | ERI {:.2} -> {:.2} ({:+.2}) | Burn {:.1}% | Owl {:.1}",
+                            "  - {:<38} | ERI {:.2} -> {:.2} ({:+.2}) | Burn {:.1}% | Owl {:.1} | {:.0} tCO2e ({:.1}% res.)",
                             row.scenario_label,
                             row.initial_eri,
                             row.final_eri,
                             row.eri_delta,
                             row.final_burn_risk * 100.0,
-                            row.owl_habitat_index
+                            row.owl_habitat_index,
+                            row.final_co2e_tonnes,
+                            row.fire_resilient_carbon_pct
                         );
                     }
                     println!("Wrote JSON -> {} and CSV -> {}", jp.display(), cp.display());
