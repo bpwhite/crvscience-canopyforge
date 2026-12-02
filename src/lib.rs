@@ -27,8 +27,10 @@ pub mod strategies;
 pub mod wgpu_renderer;
 
 pub use ecology::{
-    compute_watershed_carbon_audit, format_watershed_carbon_csv, EcotypeCarbonSummary,
-    WatershedCarbonAudit,
+    compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
+    format_watershed_carbon_csv, format_watershed_connectivity_csv,
+    format_watershed_connectivity_json, EcotypeCarbonSummary, WatershedCarbonAudit,
+    WatershedConnectivityAudit,
 };
 pub use scorecard::{
     evaluate_century_restoration_scorecard, export_century_scorecard_files,

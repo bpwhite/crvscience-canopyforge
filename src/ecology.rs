@@ -444,6 +444,221 @@ pub fn format_watershed_carbon_csv(audit: &WatershedCarbonAudit) -> String {
     out
 }
 
+/// Landscape-ecology fragmentation, old-growth core connectivity (Jaeger 2000 `m_eff`),
+/// and east-west (`-X`) wildfire fuel-continuity percolation audit across the `256 ha` grid.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatershedConnectivityAudit {
+    pub schema_version: String,
+    pub total_area_ha: usize,
+    pub old_growth_area_ha: usize,
+    pub old_growth_patch_count: usize,
+    pub largest_old_growth_patch_ha: usize,
+    pub largest_patch_index_pct: f32,
+    pub effective_mesh_size_ha: f32,
+    pub interior_core_ha: usize,
+    pub exposed_edge_ha: usize,
+    pub edge_to_area_ratio: f32,
+    pub high_fuel_area_ha: usize,
+    pub high_fuel_cluster_count: usize,
+    pub largest_fuel_cluster_ha: usize,
+    pub east_west_fire_percolation_span_pct: f32,
+    pub riparian_corridor_ha: usize,
+    pub riparian_refugia_connected_pct: f32,
+}
+
+fn connected_components_4(mask: &[bool]) -> Vec<Vec<(usize, usize)>> {
+    let mut visited = vec![false; mask.len()];
+    let mut components = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+
+    for z in 0..GRID_SIZE {
+        for x in 0..GRID_SIZE {
+            let idx = z * GRID_SIZE + x;
+            if idx >= mask.len() || !mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            queue.clear();
+            queue.push_back((x, z));
+            let mut comp = Vec::new();
+            while let Some((cx, cz)) = queue.pop_front() {
+                comp.push((cx, cz));
+                const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+                for (dx, dz) in DIRS {
+                    let nx = cx as isize + dx;
+                    let nz = cz as isize + dz;
+                    if nx < 0 || nz < 0 || nx >= GRID_SIZE as isize || nz >= GRID_SIZE as isize {
+                        continue;
+                    }
+                    let nidx = (nz as usize) * GRID_SIZE + (nx as usize);
+                    if nidx < mask.len() && mask[nidx] && !visited[nidx] {
+                        visited[nidx] = true;
+                        queue.push_back((nx as usize, nz as usize));
+                    }
+                }
+            }
+            components.push(comp);
+        }
+    }
+    components
+}
+
+/// Computes landscape fragmentation (`m_eff`, LPI, interior core vs. edge), wildfire fuel-continuity
+/// percolation (`-X` east-west span), and riparian thermal-refugia continuity across the `16 × 16` basin.
+pub fn compute_watershed_connectivity_audit(tiles: &[TileState]) -> WatershedConnectivityAudit {
+    let total_area_ha = tiles.len().max(1);
+    let mut og_mask = vec![false; GRID_SIZE * GRID_SIZE];
+    let mut fuel_mask = vec![false; GRID_SIZE * GRID_SIZE];
+    let mut riparian_refugia_mask = vec![false; GRID_SIZE * GRID_SIZE];
+    let mut riparian_corridor_ha = 0_usize;
+
+    for t in tiles {
+        let idx = t.z * GRID_SIZE + t.x;
+        if idx >= og_mask.len() {
+            continue;
+        }
+        // Mature / old-growth structural canopy threshold (old_growth_maturity >= 0.55 & canopy >= 0.60)
+        if t.old_growth_maturity >= 0.55 && t.canopy_biomass >= 0.60 {
+            og_mask[idx] = true;
+        }
+        // Contiguous elevated crown-fire fuel hazard (burn_risk >= 0.45 or ladder_fuels >= 0.55)
+        if t.burn_risk >= 0.45 || t.ladder_fuels >= 0.55 {
+            fuel_mask[idx] = true;
+        }
+        if t.ecotype == Ecotype::RiparianSalmonCreek {
+            riparian_corridor_ha += 1;
+            if t.soil_moisture >= 0.65 && t.bda_lwd_level >= 0.25 {
+                riparian_refugia_mask[idx] = true;
+            }
+        }
+    }
+
+    let og_comps = connected_components_4(&og_mask);
+    let old_growth_area_ha: usize = og_comps.iter().map(Vec::len).sum();
+    let old_growth_patch_count = og_comps.len();
+    let largest_old_growth_patch_ha = og_comps.iter().map(Vec::len).max().unwrap_or(0);
+    let largest_patch_index_pct = (largest_old_growth_patch_ha as f32 / total_area_ha as f32) * 100.0;
+    let sum_sq: f64 = og_comps
+        .iter()
+        .map(|c| {
+            let a = c.len() as f64;
+            a * a
+        })
+        .sum();
+    // Jaeger (2000) Effective Mesh Size: m_eff = (1 / A_total) * sum(A_i^2)
+    let effective_mesh_size_ha = (sum_sq / (total_area_ha as f64)) as f32;
+
+    let mut interior_core_ha = 0_usize;
+    let mut exposed_edge_ha = 0_usize;
+    let mut perimeter_edges = 0_usize;
+    for z in 0..GRID_SIZE {
+        for x in 0..GRID_SIZE {
+            let idx = z * GRID_SIZE + x;
+            if !og_mask[idx] {
+                continue;
+            }
+            let mut non_og_neighbors = 0_usize;
+            for (dx, dz) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+                let nx = x as isize + dx;
+                let nz = z as isize + dz;
+                if nx < 0 || nz < 0 || nx >= GRID_SIZE as isize || nz >= GRID_SIZE as isize {
+                    non_og_neighbors += 1;
+                } else {
+                    let nidx = (nz as usize) * GRID_SIZE + (nx as usize);
+                    if !og_mask[nidx] {
+                        non_og_neighbors += 1;
+                    }
+                }
+            }
+            perimeter_edges += non_og_neighbors;
+            if non_og_neighbors == 0 {
+                interior_core_ha += 1;
+            } else {
+                exposed_edge_ha += 1;
+            }
+        }
+    }
+    let edge_to_area_ratio = if old_growth_area_ha > 0 {
+        perimeter_edges as f32 / old_growth_area_ha as f32
+    } else {
+        0.0
+    };
+
+    let fuel_comps = connected_components_4(&fuel_mask);
+    let high_fuel_area_ha: usize = fuel_comps.iter().map(Vec::len).sum();
+    let high_fuel_cluster_count = fuel_comps.len();
+    let largest_fuel_cluster_ha = fuel_comps.iter().map(Vec::len).max().unwrap_or(0);
+    let mut max_x_span = 0_usize;
+    for comp in &fuel_comps {
+        let mut min_x = GRID_SIZE;
+        let mut max_x = 0_usize;
+        for &(cx, _) in comp {
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+        }
+        if !comp.is_empty() {
+            max_x_span = max_x_span.max(max_x.saturating_sub(min_x) + 1);
+        }
+    }
+    let east_west_fire_percolation_span_pct = (max_x_span as f32 / GRID_SIZE as f32) * 100.0;
+
+    let rip_comps = connected_components_4(&riparian_refugia_mask);
+    let largest_rip_refugia = rip_comps.iter().map(Vec::len).max().unwrap_or(0);
+    let riparian_refugia_connected_pct = if riparian_corridor_ha > 0 {
+        (largest_rip_refugia as f32 / riparian_corridor_ha as f32) * 100.0
+    } else {
+        0.0
+    };
+
+    WatershedConnectivityAudit {
+        schema_version: "1.0".to_string(),
+        total_area_ha: tiles.len(),
+        old_growth_area_ha,
+        old_growth_patch_count,
+        largest_old_growth_patch_ha,
+        largest_patch_index_pct,
+        effective_mesh_size_ha,
+        interior_core_ha,
+        exposed_edge_ha,
+        edge_to_area_ratio,
+        high_fuel_area_ha,
+        high_fuel_cluster_count,
+        largest_fuel_cluster_ha,
+        east_west_fire_percolation_span_pct,
+        riparian_corridor_ha,
+        riparian_refugia_connected_pct,
+    }
+}
+
+/// Formats a [`WatershedConnectivityAudit`] as an RFC 4180 CSV single-row basin summary.
+pub fn format_watershed_connectivity_csv(audit: &WatershedConnectivityAudit) -> String {
+    format!(
+        "total_area_ha,old_growth_area_ha,old_growth_patch_count,largest_old_growth_patch_ha,largest_patch_index_pct,effective_mesh_size_ha,interior_core_ha,exposed_edge_ha,edge_to_area_ratio,high_fuel_area_ha,high_fuel_cluster_count,largest_fuel_cluster_ha,east_west_fire_percolation_span_pct,riparian_corridor_ha,riparian_refugia_connected_pct\n{},{},{},{},{:.2},{:.3},{},{},{:.3},{},{},{},{:.2},{},{:.2}\n",
+        audit.total_area_ha,
+        audit.old_growth_area_ha,
+        audit.old_growth_patch_count,
+        audit.largest_old_growth_patch_ha,
+        audit.largest_patch_index_pct,
+        audit.effective_mesh_size_ha,
+        audit.interior_core_ha,
+        audit.exposed_edge_ha,
+        audit.edge_to_area_ratio,
+        audit.high_fuel_area_ha,
+        audit.high_fuel_cluster_count,
+        audit.largest_fuel_cluster_ha,
+        audit.east_west_fire_percolation_span_pct,
+        audit.riparian_corridor_ha,
+        audit.riparian_refugia_connected_pct,
+    )
+}
+
+/// Formats a [`WatershedConnectivityAudit`] as pretty-printed JSON.
+pub fn format_watershed_connectivity_json(
+    audit: &WatershedConnectivityAudit,
+) -> Result<String, String> {
+    serde_json::to_string_pretty(audit).map_err(|e| format!("Connectivity JSON error: {e}"))
+}
+
 pub fn build_initial_watershed(rng: &mut ChaCha8Rng) -> Vec<TileState> {
     let mut tiles = Vec::with_capacity(GRID_SIZE * GRID_SIZE);
     for z in 0..GRID_SIZE {

@@ -18,7 +18,9 @@
 
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
 use canopyforge::{
-    compute_watershed_carbon_audit, export_century_scorecard_files, format_watershed_carbon_csv,
+    compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
+    export_century_scorecard_files, format_watershed_carbon_csv, format_watershed_connectivity_csv,
+    format_watershed_connectivity_json,
 };
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
@@ -70,6 +72,10 @@ enum Commands {
         export_json: Option<String>,
         #[arg(long)]
         export_carbon_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_connectivity_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_connectivity_json: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -121,6 +127,8 @@ fn main() -> eframe::Result<()> {
             years,
             export_json,
             export_carbon_csv,
+            export_connectivity_csv,
+            export_connectivity_json,
         } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
@@ -129,6 +137,7 @@ fn main() -> eframe::Result<()> {
                 app.step_simulation(0.1);
             }
             let carbon_audit = compute_watershed_carbon_audit(&app.tiles);
+            let conn_audit = compute_watershed_connectivity_audit(&app.tiles);
             println!(
                 "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Carbon: {:.0} tCO2e ({:.1}% fire-resilient, {:.1}% riparian refugia) | Next Grant: ${:.0}",
                 years,
@@ -137,6 +146,16 @@ fn main() -> eframe::Result<()> {
                 carbon_audit.fire_resilient_carbon_pct,
                 carbon_audit.riparian_refugia_pct,
                 app.ledger.annual_grant
+            );
+            println!(
+                "Landscape Connectivity: Old-Growth {} ha ({} patches, m_eff={:.2} ha, LPI={:.1}%, Core={} ha) | Fuel Percolation: {} clusters, E-W span {:.1}%",
+                conn_audit.old_growth_area_ha,
+                conn_audit.old_growth_patch_count,
+                conn_audit.effective_mesh_size_ha,
+                conn_audit.largest_patch_index_pct,
+                conn_audit.interior_core_ha,
+                conn_audit.high_fuel_cluster_count,
+                conn_audit.east_west_fire_percolation_span_pct
             );
             for pop in &app.populations {
                 println!(
@@ -162,6 +181,35 @@ fn main() -> eframe::Result<()> {
                     std::process::exit(1);
                 }
                 println!("Exported Carbon & Refugia CSV to {}", csv_path.display());
+            }
+            if let Some(csv_path) = export_connectivity_csv {
+                let csv = format_watershed_connectivity_csv(&conn_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Connectivity CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "Exported Connectivity & Percolation CSV to {}",
+                    csv_path.display()
+                );
+            }
+            if let Some(json_path) = export_connectivity_json {
+                match format_watershed_connectivity_json(&conn_audit) {
+                    Ok(json) => {
+                        if let Err(err) = fs::write(&json_path, json) {
+                            eprintln!("Connectivity JSON export error: {err}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported Connectivity & Percolation JSON to {}",
+                            json_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Ok(())
         }

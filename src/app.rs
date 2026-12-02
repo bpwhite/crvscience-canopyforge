@@ -24,8 +24,9 @@ use crate::agents::{
 use crate::camera::{CameraPreset, IsometricZoomCamera};
 use crate::ecology::{
     build_initial_watershed, compute_current_vpd_kpa, compute_watershed_carbon_audit,
-    format_watershed_carbon_csv, step_watershed_ecology, ClimateRegime, Ecotype, Season,
-    TileState, DAYS_PER_YEAR, GRID_SIZE,
+    compute_watershed_connectivity_audit, format_watershed_carbon_csv,
+    format_watershed_connectivity_csv, format_watershed_connectivity_json, step_watershed_ecology,
+    ClimateRegime, Ecotype, Season, TileState, DAYS_PER_YEAR, GRID_SIZE,
 };
 use crate::models_3d::{
     build_static_watershed_meshes, compose_watershed_scene_meshes, overlay_legend_color, MapOverlay,
@@ -61,6 +62,8 @@ pub enum CanopyPaletteAction {
     ToggleAuditModal,
     ExportCenturyScorecard,
     ExportCarbonRefugiaCsv,
+    ExportConnectivityCsv,
+    ExportConnectivityJson,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -602,6 +605,67 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_connectivity_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Connectivity export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_connectivity_audit(&self.tiles);
+        let csv_path = std::path::Path::new(dir).join("canopyforge_connectivity_percolation.csv");
+        let csv = format_watershed_connectivity_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Connectivity CSV (m_eff={:.2} ha, LPI={:.1}%, E-W fuel span {:.1}%) -> {}",
+                    audit.effective_mesh_size_ha,
+                    audit.largest_patch_index_pct,
+                    audit.east_west_fire_percolation_span_pct,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Connectivity CSV export error: {err}");
+            }
+        }
+    }
+
+    pub fn export_connectivity_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Connectivity export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_connectivity_audit(&self.tiles);
+        let json_path = std::path::Path::new(dir).join("canopyforge_connectivity_percolation.json");
+        match format_watershed_connectivity_json(&audit) {
+            Ok(json) => match std::fs::write(&json_path, json) {
+                Ok(()) => {
+                    self.last_feedback_banner = format!(
+                        "Exported Connectivity JSON (m_eff={:.2} ha, Core={} ha) -> {}",
+                        audit.effective_mesh_size_ha,
+                        audit.interior_core_ha,
+                        json_path.display()
+                    );
+                }
+                Err(err) => {
+                    self.last_feedback_banner = format!("Connectivity JSON export error: {err}");
+                }
+            },
+            Err(err) => {
+                self.last_feedback_banner = err;
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -629,6 +693,8 @@ impl CanopyForgeApp {
             ("Simulation: Play / Pause (Space)", "Simulation", CanopyPaletteAction::TogglePause),
             ("Audit: Open Annual Audit & History Summary", "Audit", CanopyPaletteAction::ToggleAuditModal),
             ("Audit: Export Carbon & Fire-Refugia Budget (CSV)", "Audit", CanopyPaletteAction::ExportCarbonRefugiaCsv),
+            ("Audit: Export Landscape Connectivity & Fuel Percolation (CSV)", "Audit", CanopyPaletteAction::ExportConnectivityCsv),
+            ("Audit: Export Landscape Connectivity & Fuel Percolation (JSON)", "Audit", CanopyPaletteAction::ExportConnectivityJson),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -693,6 +759,12 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportCarbonRefugiaCsv => {
                 self.export_carbon_refugia_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportConnectivityCsv => {
+                self.export_connectivity_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportConnectivityJson => {
+                self.export_connectivity_json_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -1773,12 +1845,36 @@ impl CanopyForgeApp {
                         }
                     });
                     ui.separator();
+                    let conn_audit = compute_watershed_connectivity_audit(&self.tiles);
+                    ui.strong(format!(
+                        "Landscape Connectivity & Fuel Percolation: OG {} ha ({} patches, m_eff {:.2} ha, LPI {:.1}%)",
+                        conn_audit.old_growth_area_ha,
+                        conn_audit.old_growth_patch_count,
+                        conn_audit.effective_mesh_size_ha,
+                        conn_audit.largest_patch_index_pct
+                    ));
+                    ui.small(format!(
+                        "Interior Core {} ha | Exposed Edge {} ha (P/A {:.2}) | High-Fuel Clusters {} (E-W Span {:.1}%) | Riparian Refugia Continuity {:.1}%",
+                        conn_audit.interior_core_ha,
+                        conn_audit.exposed_edge_ha,
+                        conn_audit.edge_to_area_ratio,
+                        conn_audit.high_fuel_cluster_count,
+                        conn_audit.east_west_fire_percolation_span_pct,
+                        conn_audit.riparian_refugia_connected_pct
+                    ));
+                    ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
                             self.export_century_scorecard_to_dir();
                         }
                         if ui.button("Export Carbon & Refugia CSV").clicked() {
                             self.export_carbon_refugia_csv_to_dir();
+                        }
+                        if ui.button("Export Connectivity CSV").clicked() {
+                            self.export_connectivity_csv_to_dir();
+                        }
+                        if ui.button("Export Connectivity JSON").clicked() {
+                            self.export_connectivity_json_to_dir();
                         }
                     });
                     if let Some(sc) = &self.last_scorecard {

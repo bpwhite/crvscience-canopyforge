@@ -20,7 +20,11 @@ use canopyforge::agents::{
     WildlifeSpecies,
 };
 use canopyforge::app::{CanopyForgeApp, CanopyPaletteAction};
-use canopyforge::ecology::{build_initial_watershed, Ecotype, Season};
+use canopyforge::ecology::{
+    build_initial_watershed, compute_watershed_connectivity_audit,
+    format_watershed_connectivity_csv, format_watershed_connectivity_json, Ecotype, Season,
+    WatershedConnectivityAudit,
+};
 use canopyforge::persistence::SaveDatabase;
 use canopyforge::scorecard::{
     evaluate_century_restoration_scorecard, export_century_scorecard_files,
@@ -479,5 +483,73 @@ fn palette_exports_carbon_refugia_csv() {
     let content = std::fs::read_to_string(&csv_path).expect("read carbon csv");
     assert!(content.contains("BASIN_TOTAL"));
     assert!(content.contains("ECOTYPE,OGC"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn connectivity_audit_tracks_effective_mesh_size_core_and_fuel_percolation() {
+    let mut rng = ChaCha8Rng::seed_from_u64(2026);
+    let mut tiles = build_initial_watershed(&mut rng);
+    let base = compute_watershed_connectivity_audit(&tiles);
+    assert_eq!(base.total_area_ha, 256);
+    assert!(base.old_growth_area_ha > 20);
+    assert_eq!(
+        base.interior_core_ha + base.exposed_edge_ha,
+        base.old_growth_area_ha
+    );
+    assert!(base.effective_mesh_size_ha > 0.0);
+    assert!(base.largest_patch_index_pct > 0.0 && base.largest_patch_index_pct <= 100.0);
+
+    // Fragmenting the old-growth core with a clearcut stripe must strictly reduce Jaeger's m_eff
+    for t in &mut tiles {
+        if t.z == 4 {
+            t.old_growth_maturity = 0.08;
+            t.canopy_biomass = 0.15;
+            t.burn_risk = 0.72;
+            t.ladder_fuels = 0.78;
+        }
+    }
+    let fragmented = compute_watershed_connectivity_audit(&tiles);
+    assert!(
+        fragmented.effective_mesh_size_ha < base.effective_mesh_size_ha,
+        "Fragmenting old-growth core must decrease m_eff ({} vs {})",
+        fragmented.effective_mesh_size_ha,
+        base.effective_mesh_size_ha
+    );
+    // Continuous east-west high-fuel stripe across z=4 spans all 16 columns => 100% E-W percolation
+    assert!(
+        (fragmented.east_west_fire_percolation_span_pct - 100.0).abs() < 1e-4,
+        "Expected 100% E-W fuel percolation span, got {}",
+        fragmented.east_west_fire_percolation_span_pct
+    );
+
+    let csv = format_watershed_connectivity_csv(&fragmented);
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.contains("effective_mesh_size_ha"));
+    let json = format_watershed_connectivity_json(&fragmented).expect("connectivity json");
+    let parsed: WatershedConnectivityAudit = serde_json::from_str(&json).expect("parse json");
+    assert_eq!(parsed.total_area_ha, 256);
+    assert_eq!(parsed.old_growth_area_ha, fragmented.old_growth_area_ha);
+}
+
+#[test]
+fn palette_exports_connectivity_csv_and_json() {
+    let mut app = CanopyForgeApp::new_simulation(2026, None);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "canopyforge_connectivity_palette_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    app.export_dir_input = tmp_dir.display().to_string();
+    app.execute_palette_action(CanopyPaletteAction::ExportConnectivityCsv);
+    app.execute_palette_action(CanopyPaletteAction::ExportConnectivityJson);
+    let csv_path = tmp_dir.join("canopyforge_connectivity_percolation.csv");
+    let json_path = tmp_dir.join("canopyforge_connectivity_percolation.json");
+    assert!(csv_path.exists());
+    assert!(json_path.exists());
+    let csv = std::fs::read_to_string(&csv_path).expect("read connectivity csv");
+    assert!(csv.contains("east_west_fire_percolation_span_pct"));
+    let json = std::fs::read_to_string(&json_path).expect("read connectivity json");
+    assert!(json.contains("\"effective_mesh_size_ha\""));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
