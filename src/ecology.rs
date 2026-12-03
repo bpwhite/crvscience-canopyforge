@@ -659,6 +659,197 @@ pub fn format_watershed_connectivity_json(
     serde_json::to_string_pretty(audit).map_err(|e| format!("Connectivity JSON error: {e}"))
 }
 
+/// PNW Coast Range hydrological water-balance, BDA hyporheic storage & stream thermal regime audit
+/// (Oregon DEQ / EPA Coho Salmon thermal suitability thresholds: <= 16.0 C optimal, 16-18 C suboptimal, > 18 C stress).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatershedHydrologyAudit {
+    pub schema_version: String,
+    pub total_area_ha: usize,
+    pub climate_regime: String,
+    pub current_vpd_kpa: f32,
+    pub mean_soil_moisture: f32,
+    pub canopy_interception_pct: f32,
+    pub baseflow_index: f32,
+    pub peak_runoff_attenuation_pct: f32,
+    pub bda_hyporheic_storage_m3: f32,
+    pub mean_bda_lwd_level: f32,
+    pub riparian_shade_pct: f32,
+    pub summer_stream_temp_c: f32,
+    pub bda_hyporheic_cooling_c: f32,
+    pub coho_thermal_suitability: String,
+    pub cold_water_refugia_reaches: usize,
+    pub total_creek_reaches: usize,
+    pub cold_water_refugia_pct: f32,
+}
+
+/// Computes PNW watershed hydrology, BDA hyporheic retention, Baseflow Index (BFI),
+/// and summer Coho Salmon stream thermal regime across the 256 ha (`16 x 16`) grid.
+pub fn compute_watershed_hydrology_audit(
+    tiles: &[TileState],
+    climate: ClimateRegime,
+    day_of_year: f32,
+) -> WatershedHydrologyAudit {
+    let n = tiles.len().max(1) as f32;
+    let current_vpd_kpa = compute_current_vpd_kpa(day_of_year, climate);
+    let precip_factor = climate.precipitation_factor();
+
+    let mut moisture_sum = 0.0_f32;
+    let mut interception_sum = 0.0_f32;
+    let mut infiltration_sum = 0.0_f32;
+    let mut bda_storage_m3 = 0.0_f32;
+
+    let mut creek_count = 0_usize;
+    let mut creek_shade_sum = 0.0_f32;
+    let mut creek_bda_sum = 0.0_f32;
+    let mut creek_temp_sum = 0.0_f32;
+    let mut creek_cooling_sum = 0.0_f32;
+    let mut cold_refugia_reaches = 0_usize;
+
+    // Regional ambient baseline summer stream temperature before shade & BDA hyporheic cooling
+    let ambient_base_c = match climate {
+        ClimateRegime::CoolWetLaNina => 19.2,
+        ClimateRegime::NormalMaritime => 20.6,
+        ClimateRegime::WarmDrySummer => 22.1,
+        ClimateRegime::SevereVpdDrought => 23.6,
+    };
+
+    for t in tiles {
+        moisture_sum += t.soil_moisture;
+        // Multi-layered PNW conifer canopy intercepts ~12-34% of maritime rainfall
+        let canopy_int = (0.08 + 0.18 * t.canopy_biomass + 0.08 * t.old_growth_maturity)
+            .clamp(0.05, 0.36);
+        interception_sum += canopy_int;
+
+        // Organic forest floor, mycorrhizal soil, and BDA ponds drive subsurface infiltration vs flashy runoff
+        let infil = (0.35
+            + 0.30 * t.old_growth_maturity
+            + 0.18 * t.native_understory
+            + 0.14 * t.mycorrhizal_index
+            + 0.12 * t.bda_lwd_level
+            - 0.15 * t.invasive_cover)
+            .clamp(0.18, 0.96);
+        infiltration_sum += infil;
+
+        if t.ecotype == Ecotype::RiparianSalmonCreek {
+            creek_count += 1;
+            // Each 1 ha creek reach with full BDA/LWD stores ~2,400 m^3 in beaver ponds & hyporheic gravel bars
+            bda_storage_m3 += t.bda_lwd_level * 2400.0 * precip_factor;
+
+            let shade = (0.25 * t.native_understory
+                + 0.55 * t.canopy_biomass
+                + 0.20 * t.old_growth_maturity)
+                .clamp(0.08, 0.96);
+            creek_shade_sum += shade;
+            creek_bda_sum += t.bda_lwd_level;
+
+            // Riparian shade reduces solar radiation heating up to 4.6 C; BDA hyporheic upwelling cools up to 2.8 C
+            let shade_cooling_c = shade * 4.6;
+            let bda_cooling_c = t.bda_lwd_level * 2.8 * (0.55 + 0.45 * t.soil_moisture);
+            let reach_temp_c = (ambient_base_c - shade_cooling_c - bda_cooling_c).clamp(9.5, 25.0);
+
+            creek_temp_sum += reach_temp_c;
+            creek_cooling_sum += bda_cooling_c;
+            if reach_temp_c <= 16.0 {
+                cold_refugia_reaches += 1;
+            }
+        }
+    }
+
+    let mean_soil_moisture = moisture_sum / n;
+    let canopy_interception_pct = (interception_sum / n) * 100.0;
+    let mean_infiltration = infiltration_sum / n;
+    let mean_bda_lwd_level = if creek_count > 0 {
+        creek_bda_sum / (creek_count as f32)
+    } else {
+        0.0
+    };
+    let riparian_shade_pct = if creek_count > 0 {
+        (creek_shade_sum / (creek_count as f32)) * 100.0
+    } else {
+        0.0
+    };
+
+    // Baseflow Index (BFI): proportion of annual stream discharge sustained by slow groundwater/hyporheic flow
+    let baseflow_index = (mean_infiltration * 0.68
+        + mean_soil_moisture * 0.22
+        + mean_bda_lwd_level * 0.14)
+        .clamp(0.20, 0.95);
+    let peak_runoff_attenuation_pct = ((baseflow_index - 0.20) / 0.75 * 62.0
+        + canopy_interception_pct * 0.55)
+        .clamp(5.0, 82.0);
+
+    let summer_stream_temp_c = if creek_count > 0 {
+        creek_temp_sum / (creek_count as f32)
+    } else {
+        ambient_base_c
+    };
+    let bda_hyporheic_cooling_c = if creek_count > 0 {
+        creek_cooling_sum / (creek_count as f32)
+    } else {
+        0.0
+    };
+    let cold_water_refugia_pct = if creek_count > 0 {
+        (cold_refugia_reaches as f32 / creek_count as f32) * 100.0
+    } else {
+        0.0
+    };
+    let coho_thermal_suitability = if summer_stream_temp_c <= 16.0 {
+        "Optimal (<=16.0 C Coho Core Refugia)".to_string()
+    } else if summer_stream_temp_c <= 18.0 {
+        "Suboptimal (16.0-18.0 C Marginal Rearing)".to_string()
+    } else {
+        "Thermal Stress (>18.0 C Impaired)".to_string()
+    };
+
+    WatershedHydrologyAudit {
+        schema_version: "1.0".to_string(),
+        total_area_ha: tiles.len(),
+        climate_regime: climate.label().to_string(),
+        current_vpd_kpa,
+        mean_soil_moisture,
+        canopy_interception_pct,
+        baseflow_index,
+        peak_runoff_attenuation_pct,
+        bda_hyporheic_storage_m3: bda_storage_m3,
+        mean_bda_lwd_level,
+        riparian_shade_pct,
+        summer_stream_temp_c,
+        bda_hyporheic_cooling_c,
+        coho_thermal_suitability,
+        cold_water_refugia_reaches: cold_refugia_reaches,
+        total_creek_reaches: creek_count,
+        cold_water_refugia_pct,
+    }
+}
+
+/// Formats a [`WatershedHydrologyAudit`] as an RFC 4180 CSV single-row summary.
+pub fn format_watershed_hydrology_csv(audit: &WatershedHydrologyAudit) -> String {
+    format!(
+        "total_area_ha,climate_regime,current_vpd_kpa,mean_soil_moisture,canopy_interception_pct,baseflow_index,peak_runoff_attenuation_pct,bda_hyporheic_storage_m3,mean_bda_lwd_level,riparian_shade_pct,summer_stream_temp_c,bda_hyporheic_cooling_c,coho_thermal_suitability,cold_water_refugia_reaches,total_creek_reaches,cold_water_refugia_pct\n{},\"{}\",{:.3},{:.4},{:.2},{:.4},{:.2},{:.1},{:.4},{:.2},{:.2},{:.2},\"{}\",{},{},{:.2}\n",
+        audit.total_area_ha,
+        audit.climate_regime.replace('"', "\"\""),
+        audit.current_vpd_kpa,
+        audit.mean_soil_moisture,
+        audit.canopy_interception_pct,
+        audit.baseflow_index,
+        audit.peak_runoff_attenuation_pct,
+        audit.bda_hyporheic_storage_m3,
+        audit.mean_bda_lwd_level,
+        audit.riparian_shade_pct,
+        audit.summer_stream_temp_c,
+        audit.bda_hyporheic_cooling_c,
+        audit.coho_thermal_suitability.replace('"', "\"\""),
+        audit.cold_water_refugia_reaches,
+        audit.total_creek_reaches,
+        audit.cold_water_refugia_pct,
+    )
+}
+
+/// Formats a [`WatershedHydrologyAudit`] as pretty-printed JSON.
+pub fn format_watershed_hydrology_json(audit: &WatershedHydrologyAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit).map_err(|e| format!("Hydrology JSON error: {e}"))
+}
+
 pub fn build_initial_watershed(rng: &mut ChaCha8Rng) -> Vec<TileState> {
     let mut tiles = Vec::with_capacity(GRID_SIZE * GRID_SIZE);
     for z in 0..GRID_SIZE {
@@ -1135,5 +1326,45 @@ mod tests {
             west_ignitions > east_ignitions,
             "Offshore east wind (-X) must drive higher westward spread ({west_ignitions}) than eastward ({east_ignitions})"
         );
+    }
+
+    #[test]
+    fn hydrology_audit_shows_bda_and_shade_cool_summer_creek_and_boost_bfi() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let degraded = build_initial_watershed(&mut rng);
+        let mut restored = degraded.clone();
+        for t in &mut restored {
+            t.old_growth_maturity = 0.88;
+            t.canopy_biomass = 0.90;
+            t.native_understory = 0.85;
+            t.mycorrhizal_index = 0.85;
+            t.invasive_cover = 0.02;
+            t.soil_moisture = 0.82;
+            if t.ecotype == Ecotype::RiparianSalmonCreek {
+                t.bda_lwd_level = 0.92;
+            }
+        }
+        let deg_audit =
+            compute_watershed_hydrology_audit(&degraded, ClimateRegime::WarmDrySummer, 145.0);
+        let res_audit =
+            compute_watershed_hydrology_audit(&restored, ClimateRegime::WarmDrySummer, 145.0);
+
+        assert!(res_audit.baseflow_index > deg_audit.baseflow_index + 0.10);
+        assert!(res_audit.peak_runoff_attenuation_pct > deg_audit.peak_runoff_attenuation_pct);
+        assert!(res_audit.bda_hyporheic_storage_m3 > deg_audit.bda_hyporheic_storage_m3);
+        assert!(res_audit.summer_stream_temp_c < deg_audit.summer_stream_temp_c - 1.5);
+        assert!(res_audit.summer_stream_temp_c <= 16.0);
+        assert!(res_audit.coho_thermal_suitability.starts_with("Optimal"));
+        assert!(res_audit.cold_water_refugia_pct >= 99.0);
+
+        let csv = format_watershed_hydrology_csv(&res_audit);
+        assert_eq!(csv.lines().count(), 2);
+        assert!(csv.starts_with("total_area_ha,climate_regime,current_vpd_kpa"));
+
+        let json = format_watershed_hydrology_json(&res_audit).expect("hydrology json");
+        let parsed: WatershedHydrologyAudit =
+            serde_json::from_str(&json).expect("parse hydrology json");
+        assert_eq!(parsed.total_area_ha, 256);
+        assert_eq!(parsed.total_creek_reaches, res_audit.total_creek_reaches);
     }
 }

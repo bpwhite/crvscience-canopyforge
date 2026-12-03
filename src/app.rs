@@ -24,9 +24,11 @@ use crate::agents::{
 use crate::camera::{CameraPreset, IsometricZoomCamera};
 use crate::ecology::{
     build_initial_watershed, compute_current_vpd_kpa, compute_watershed_carbon_audit,
-    compute_watershed_connectivity_audit, format_watershed_carbon_csv,
-    format_watershed_connectivity_csv, format_watershed_connectivity_json, step_watershed_ecology,
-    ClimateRegime, Ecotype, Season, TileState, DAYS_PER_YEAR, GRID_SIZE,
+    compute_watershed_connectivity_audit, compute_watershed_hydrology_audit,
+    format_watershed_carbon_csv, format_watershed_connectivity_csv,
+    format_watershed_connectivity_json, format_watershed_hydrology_csv,
+    format_watershed_hydrology_json, step_watershed_ecology, ClimateRegime, Ecotype, Season,
+    TileState, DAYS_PER_YEAR, GRID_SIZE,
 };
 use crate::models_3d::{
     build_static_watershed_meshes, compose_watershed_scene_meshes, overlay_legend_color, MapOverlay,
@@ -64,6 +66,8 @@ pub enum CanopyPaletteAction {
     ExportCarbonRefugiaCsv,
     ExportConnectivityCsv,
     ExportConnectivityJson,
+    ExportHydrologyCsv,
+    ExportHydrologyJson,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -666,6 +670,76 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_hydrology_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Hydrology export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_hydrology_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let csv_path = std::path::Path::new(dir).join("canopyforge_hydrology_thermal.csv");
+        let csv = format_watershed_hydrology_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Hydrology CSV (BFI={:.3}, Stream {:.2} C, Refugia {:.1}%) -> {}",
+                    audit.baseflow_index,
+                    audit.summer_stream_temp_c,
+                    audit.cold_water_refugia_pct,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Hydrology CSV export error: {err}");
+            }
+        }
+    }
+
+    pub fn export_hydrology_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Hydrology export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_hydrology_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let json_path = std::path::Path::new(dir).join("canopyforge_hydrology_thermal.json");
+        match format_watershed_hydrology_json(&audit) {
+            Ok(json) => match std::fs::write(&json_path, json) {
+                Ok(()) => {
+                    self.last_feedback_banner = format!(
+                        "Exported Hydrology JSON (BFI={:.3}, BDA {:.0} m^3, Stream {:.2} C) -> {}",
+                        audit.baseflow_index,
+                        audit.bda_hyporheic_storage_m3,
+                        audit.summer_stream_temp_c,
+                        json_path.display()
+                    );
+                }
+                Err(err) => {
+                    self.last_feedback_banner = format!("Hydrology JSON export error: {err}");
+                }
+            },
+            Err(err) => {
+                self.last_feedback_banner = err;
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -695,6 +769,8 @@ impl CanopyForgeApp {
             ("Audit: Export Carbon & Fire-Refugia Budget (CSV)", "Audit", CanopyPaletteAction::ExportCarbonRefugiaCsv),
             ("Audit: Export Landscape Connectivity & Fuel Percolation (CSV)", "Audit", CanopyPaletteAction::ExportConnectivityCsv),
             ("Audit: Export Landscape Connectivity & Fuel Percolation (JSON)", "Audit", CanopyPaletteAction::ExportConnectivityJson),
+            ("Audit: Export Hydrology & Stream Thermal Regime (CSV)", "Audit", CanopyPaletteAction::ExportHydrologyCsv),
+            ("Audit: Export Hydrology & Stream Thermal Regime (JSON)", "Audit", CanopyPaletteAction::ExportHydrologyJson),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -765,6 +841,12 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportConnectivityJson => {
                 self.export_connectivity_json_to_dir();
+            }
+            CanopyPaletteAction::ExportHydrologyCsv => {
+                self.export_hydrology_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportHydrologyJson => {
+                self.export_hydrology_json_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -1863,7 +1945,30 @@ impl CanopyForgeApp {
                         conn_audit.riparian_refugia_connected_pct
                     ));
                     ui.separator();
-                    ui.horizontal(|ui| {
+                    let hydro_audit = compute_watershed_hydrology_audit(
+                        &self.tiles,
+                        self.climate_regime,
+                        self.day_of_year,
+                    );
+                    ui.strong(format!(
+                        "Watershed Hydrology & Coho Thermal Regime: BFI {:.3} | Peak Runoff Attenuation {:.1}% | Summer Stream {:.2} C ({})",
+                        hydro_audit.baseflow_index,
+                        hydro_audit.peak_runoff_attenuation_pct,
+                        hydro_audit.summer_stream_temp_c,
+                        hydro_audit.coho_thermal_suitability
+                    ));
+                    ui.small(format!(
+                        "BDA Hyporheic Storage {:.0} m^3 (-{:.2} C cooling) | Riparian Shade {:.1}% | Cold-Water Refugia {}/{} reaches ({:.1}%) | Canopy Interception {:.1}%",
+                        hydro_audit.bda_hyporheic_storage_m3,
+                        hydro_audit.bda_hyporheic_cooling_c,
+                        hydro_audit.riparian_shade_pct,
+                        hydro_audit.cold_water_refugia_reaches,
+                        hydro_audit.total_creek_reaches,
+                        hydro_audit.cold_water_refugia_pct,
+                        hydro_audit.canopy_interception_pct
+                    ));
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
                             self.export_century_scorecard_to_dir();
                         }
@@ -1875,6 +1980,12 @@ impl CanopyForgeApp {
                         }
                         if ui.button("Export Connectivity JSON").clicked() {
                             self.export_connectivity_json_to_dir();
+                        }
+                        if ui.button("Export Hydrology CSV").clicked() {
+                            self.export_hydrology_csv_to_dir();
+                        }
+                        if ui.button("Export Hydrology JSON").clicked() {
+                            self.export_hydrology_json_to_dir();
                         }
                     });
                     if let Some(sc) = &self.last_scorecard {

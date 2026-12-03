@@ -19,8 +19,10 @@
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
 use canopyforge::{
     compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
-    export_century_scorecard_files, format_watershed_carbon_csv, format_watershed_connectivity_csv,
-    format_watershed_connectivity_json,
+    compute_watershed_hydrology_audit, export_century_scorecard_files,
+    format_watershed_carbon_csv, format_watershed_connectivity_csv,
+    format_watershed_connectivity_json, format_watershed_hydrology_csv,
+    format_watershed_hydrology_json,
 };
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
@@ -76,6 +78,10 @@ enum Commands {
         export_connectivity_csv: Option<PathBuf>,
         #[arg(long)]
         export_connectivity_json: Option<PathBuf>,
+        #[arg(long)]
+        export_hydrology_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_hydrology_json: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -129,6 +135,8 @@ fn main() -> eframe::Result<()> {
             export_carbon_csv,
             export_connectivity_csv,
             export_connectivity_json,
+            export_hydrology_csv,
+            export_hydrology_json,
         } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
@@ -138,6 +146,11 @@ fn main() -> eframe::Result<()> {
             }
             let carbon_audit = compute_watershed_carbon_audit(&app.tiles);
             let conn_audit = compute_watershed_connectivity_audit(&app.tiles);
+            let hydro_audit = compute_watershed_hydrology_audit(
+                &app.tiles,
+                app.climate_regime,
+                app.day_of_year,
+            );
             println!(
                 "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Carbon: {:.0} tCO2e ({:.1}% fire-resilient, {:.1}% riparian refugia) | Next Grant: ${:.0}",
                 years,
@@ -156,6 +169,16 @@ fn main() -> eframe::Result<()> {
                 conn_audit.interior_core_ha,
                 conn_audit.high_fuel_cluster_count,
                 conn_audit.east_west_fire_percolation_span_pct
+            );
+            println!(
+                "Watershed Hydrology & Thermal Regime: BFI={:.3} | Runoff Attenuation {:.1}% | BDA Hyporheic Storage {:.0} m^3 | Summer Stream {:.2} C (-{:.2} C BDA cooling, {:.1}% cold refugia: {})",
+                hydro_audit.baseflow_index,
+                hydro_audit.peak_runoff_attenuation_pct,
+                hydro_audit.bda_hyporheic_storage_m3,
+                hydro_audit.summer_stream_temp_c,
+                hydro_audit.bda_hyporheic_cooling_c,
+                hydro_audit.cold_water_refugia_pct,
+                hydro_audit.coho_thermal_suitability
             );
             for pop in &app.populations {
                 println!(
@@ -202,6 +225,35 @@ fn main() -> eframe::Result<()> {
                         }
                         println!(
                             "Exported Connectivity & Percolation JSON to {}",
+                            json_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if let Some(csv_path) = export_hydrology_csv {
+                let csv = format_watershed_hydrology_csv(&hydro_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Hydrology CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "Exported Hydrology & Stream Thermal CSV to {}",
+                    csv_path.display()
+                );
+            }
+            if let Some(json_path) = export_hydrology_json {
+                match format_watershed_hydrology_json(&hydro_audit) {
+                    Ok(json) => {
+                        if let Err(err) = fs::write(&json_path, json) {
+                            eprintln!("Hydrology JSON export error: {err}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported Hydrology & Stream Thermal JSON to {}",
                             json_path.display()
                         );
                     }
@@ -314,6 +366,34 @@ mod tests {
                 assert_eq!(out_dir, PathBuf::from("exports"));
             }
             other => panic!("Expected Scorecard command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_simulate_hydrology_export_flags() {
+        let parsed = Cli::try_parse_from([
+            "canopyforge",
+            "simulate",
+            "--years",
+            "5",
+            "--export-hydrology-csv",
+            "hydro.csv",
+            "--export-hydrology-json",
+            "hydro.json",
+        ])
+        .expect("clap parses hydrology export flags");
+        match parsed.command {
+            Some(Commands::Simulate {
+                years,
+                export_hydrology_csv,
+                export_hydrology_json,
+                ..
+            }) => {
+                assert_eq!(years, 5);
+                assert_eq!(export_hydrology_csv, Some(PathBuf::from("hydro.csv")));
+                assert_eq!(export_hydrology_json, Some(PathBuf::from("hydro.json")));
+            }
+            other => panic!("Expected Simulate command, got {:?}", other),
         }
     }
 }
