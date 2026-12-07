@@ -26,6 +26,10 @@ pub mod scorecard;
 pub mod strategies;
 pub mod wgpu_renderer;
 
+pub use agents::{
+    compute_watershed_biodiversity_audit, format_watershed_biodiversity_csv,
+    format_watershed_biodiversity_json, SpeciesViabilityRow, WatershedBiodiversityAudit,
+};
 pub use ecology::{
     compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
     compute_watershed_hydrology_audit, format_watershed_carbon_csv,

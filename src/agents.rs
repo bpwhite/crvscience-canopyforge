@@ -742,11 +742,312 @@ fn pick_habitat_waypoint(
     Vec3::new(wx, smooth_y + height_offset, wz)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeciesViabilityRow {
+    pub species_common: String,
+    pub species_scientific: String,
+    pub count: f64,
+    pub carrying_capacity: f64,
+    pub occupancy_pct: f64,
+    pub annual_recovery_rate_pct: f64,
+    pub viability_tier: String,
+    pub limiting_habitat_factor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatershedBiodiversityAudit {
+    pub total_area_ha: usize,
+    pub species_count: usize,
+    pub secure_species_count: usize,
+    pub recovering_species_count: usize,
+    pub vulnerable_species_count: usize,
+    pub mean_occupancy_pct: f64,
+    pub shannon_diversity_h: f64,
+    pub pielou_evenness_j: f64,
+    pub simpson_diversity_1_minus_d: f64,
+    pub ecotype_structural_shannon_h: f64,
+    pub vertical_canopy_complexity_idx: f64,
+    pub owl_squirrel_prey_ratio: f64,
+    pub beaver_coho_synergy_score: f64,
+    pub trophic_integrity_label: String,
+    pub species: Vec<SpeciesViabilityRow>,
+}
+
+/// Computes a PNW watershed wildlife viability, community diversity (Shannon H',
+/// Pielou J', Simpson 1-D), ecotype structural heterogeneity, and trophic-synergy
+/// audit (Spotted Owl / Flying Squirrel prey coupling & Beaver / Coho engineering).
+pub fn compute_watershed_biodiversity_audit(
+    tiles: &[TileState],
+    populations: &[SpeciesPopulation],
+) -> WatershedBiodiversityAudit {
+    let total_area_ha = tiles.len();
+    let n_tiles = total_area_ha.max(1) as f64;
+
+    // Ecotype structural heterogeneity (Shannon H' across the 5 PNW ecotypes)
+    let mut ecotype_counts = [0_usize; 5];
+    let mut sum_canopy = 0.0_f64;
+    let mut sum_maturity = 0.0_f64;
+    let mut sum_understory = 0.0_f64;
+    let mut sum_snags = 0.0_f64;
+    let mut sum_bda = 0.0_f64;
+    let mut creek_tiles = 0_usize;
+
+    for t in tiles {
+        let idx = match t.ecotype {
+            Ecotype::OldGrowthCore => 0,
+            Ecotype::DenseSecondGrowth => 1,
+            Ecotype::RiparianSalmonCreek => 2,
+            Ecotype::DegradedClearcutEdge => 3,
+            Ecotype::UplandMeadowRidge => 4,
+        };
+        ecotype_counts[idx] += 1;
+        sum_canopy += f64::from(t.canopy_biomass);
+        sum_maturity += f64::from(t.old_growth_maturity);
+        sum_understory += f64::from(t.native_understory);
+        sum_snags += f64::from(t.snag_cavity_density);
+        if t.ecotype == Ecotype::RiparianSalmonCreek {
+            creek_tiles += 1;
+            sum_bda += f64::from(t.bda_lwd_level);
+        }
+    }
+
+    let mut ecotype_structural_shannon_h = 0.0_f64;
+    for c in ecotype_counts {
+        if c > 0 {
+            let p = c as f64 / n_tiles;
+            ecotype_structural_shannon_h -= p * p.ln();
+        }
+    }
+
+    // Vertical canopy structural complexity (multi-layer old-growth foliage height diversity proxy)
+    let mean_canopy = sum_canopy / n_tiles;
+    let mean_maturity = sum_maturity / n_tiles;
+    let mean_understory = sum_understory / n_tiles;
+    let mean_snags = sum_snags / n_tiles;
+    let vertical_canopy_complexity_idx =
+        (0.30 * mean_canopy + 0.30 * mean_maturity + 0.25 * mean_understory + 0.15 * mean_snags)
+            .clamp(0.0, 1.0);
+    let mean_creek_bda = if creek_tiles > 0 {
+        sum_bda / creek_tiles as f64
+    } else {
+        0.0
+    };
+
+    // Per-species viability & community diversity (computed on normalized N/K shares so
+    // habitat-index species like Spotted Owl are weighted fairly alongside salmon spawners)
+    let mut rows = Vec::with_capacity(populations.len());
+    let mut secure_species_count = 0_usize;
+    let mut recovering_species_count = 0_usize;
+    let mut vulnerable_species_count = 0_usize;
+    let mut sum_occ = 0.0_f64;
+    let mut norm_weights = Vec::with_capacity(populations.len());
+
+    let mut owl_count = 0.0_f64;
+    let mut squirrel_count = 0.0_f64;
+    let mut beaver_occ = 0.0_f64;
+    let mut coho_occ = 0.0_f64;
+
+    for pop in populations {
+        let count = f64::from(pop.count).max(0.0);
+        let k = f64::from(pop.carrying_capacity).max(1e-6);
+        let occ_ratio = (count / k).clamp(0.0, 1.5);
+        let occ_pct = occ_ratio * 100.0;
+        sum_occ += occ_pct;
+        norm_weights.push(occ_ratio.max(0.0));
+
+        let viability_tier = if occ_pct >= 75.0 {
+            secure_species_count += 1;
+            "Secure"
+        } else if occ_pct >= 40.0 {
+            recovering_species_count += 1;
+            "Recovering"
+        } else {
+            vulnerable_species_count += 1;
+            "Vulnerable"
+        };
+
+        let limiting_habitat_factor = match pop.species {
+            WildlifeSpecies::NorthernSpottedOwl => {
+                owl_count = count;
+                "Old-growth interior core & snag cavities"
+            }
+            WildlifeSpecies::OregonCoastCohoSalmon => {
+                coho_occ = occ_ratio.min(1.0);
+                "BDA hyporheic cold-water pools & shade"
+            }
+            WildlifeSpecies::NorthAmericanBeaver => {
+                beaver_occ = occ_ratio.min(1.0);
+                "Riparian hardwood forage & instream LWD"
+            }
+            WildlifeSpecies::RooseveltElk => "Native understory forage & meadow edge",
+            WildlifeSpecies::MarbledMurrelet => "Multi-layered old-growth nesting platforms",
+            WildlifeSpecies::NorthernFlyingSquirrel => {
+                squirrel_count = count;
+                "Mycorrhizal truffle mats & coarse woody debris"
+            }
+        };
+
+        rows.push(SpeciesViabilityRow {
+            species_common: pop.species.common_name().to_string(),
+            species_scientific: pop.species.scientific_name().to_string(),
+            count,
+            carrying_capacity: k,
+            occupancy_pct: occ_pct,
+            annual_recovery_rate_pct: f64::from(pop.annual_recovery_rate_pct),
+            viability_tier: viability_tier.to_string(),
+            limiting_habitat_factor: limiting_habitat_factor.to_string(),
+        });
+    }
+
+    let species_count = rows.len();
+    let mean_occupancy_pct = if species_count > 0 {
+        sum_occ / species_count as f64
+    } else {
+        0.0
+    };
+
+    let weight_sum: f64 = norm_weights.iter().sum();
+    let mut shannon_diversity_h = 0.0_f64;
+    let mut simpson_d = 0.0_f64;
+    if weight_sum > 1e-9 {
+        for &w in &norm_weights {
+            if w > 0.0 {
+                let p = w / weight_sum;
+                shannon_diversity_h -= p * p.ln();
+                simpson_d += p * p;
+            }
+        }
+    }
+    let pielou_evenness_j = if species_count > 1 {
+        (shannon_diversity_h / (species_count as f64).ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let simpson_diversity_1_minus_d = if weight_sum > 1e-9 {
+        (1.0 - simpson_d).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let owl_squirrel_prey_ratio = if owl_count > 1e-6 {
+        squirrel_count / owl_count
+    } else {
+        0.0
+    };
+    let beaver_coho_synergy_score =
+        ((0.40 * beaver_occ + 0.35 * coho_occ + 0.25 * mean_creek_bda) * 100.0).clamp(0.0, 100.0);
+
+    let trophic_integrity_label = if secure_species_count >= 5 && beaver_coho_synergy_score >= 65.0
+    {
+        "Intact Old-Growth Trophic Web".to_string()
+    } else if vulnerable_species_count <= 2 && mean_occupancy_pct >= 50.0 {
+        "Recovering Multi-Trophic Mosaic".to_string()
+    } else {
+        "Fragmented / Prey-Limited".to_string()
+    };
+
+    WatershedBiodiversityAudit {
+        total_area_ha,
+        species_count,
+        secure_species_count,
+        recovering_species_count,
+        vulnerable_species_count,
+        mean_occupancy_pct,
+        shannon_diversity_h,
+        pielou_evenness_j,
+        simpson_diversity_1_minus_d,
+        ecotype_structural_shannon_h,
+        vertical_canopy_complexity_idx,
+        owl_squirrel_prey_ratio,
+        beaver_coho_synergy_score,
+        trophic_integrity_label,
+        species: rows,
+    }
+}
+
+pub fn format_watershed_biodiversity_csv(audit: &WatershedBiodiversityAudit) -> String {
+    let mut out = String::from(
+        "species_common,species_scientific,count,carrying_capacity,occupancy_pct,annual_recovery_rate_pct,viability_tier,limiting_habitat_factor,watershed_shannon_h,watershed_pielou_j,watershed_simpson_1_minus_d,owl_squirrel_prey_ratio,beaver_coho_synergy_score\n",
+    );
+    for row in &audit.species {
+        out.push_str(&format!(
+            "\"{}\",\"{}\",{:.2},{:.2},{:.2},{:.2},\"{}\",\"{}\",{:.4},{:.4},{:.4},{:.2},{:.2}\n",
+            row.species_common,
+            row.species_scientific,
+            row.count,
+            row.carrying_capacity,
+            row.occupancy_pct,
+            row.annual_recovery_rate_pct,
+            row.viability_tier,
+            row.limiting_habitat_factor,
+            audit.shannon_diversity_h,
+            audit.pielou_evenness_j,
+            audit.simpson_diversity_1_minus_d,
+            audit.owl_squirrel_prey_ratio,
+            audit.beaver_coho_synergy_score
+        ));
+    }
+    out
+}
+
+pub fn format_watershed_biodiversity_json(
+    audit: &WatershedBiodiversityAudit,
+) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Biodiversity audit JSON serialization error: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ecology::build_initial_watershed;
     use rand::SeedableRng;
+
+    #[test]
+    fn biodiversity_audit_computes_diversity_and_trophic_synergy_invariants() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let mut tiles = build_initial_watershed(&mut rng);
+        let degraded_pops = initial_species_populations(&tiles);
+        let deg_audit = compute_watershed_biodiversity_audit(&tiles, &degraded_pops);
+
+        assert_eq!(deg_audit.total_area_ha, 256);
+        assert_eq!(deg_audit.species_count, 6);
+        assert!(deg_audit.shannon_diversity_h >= 0.0);
+        assert!((0.0..=1.0).contains(&deg_audit.pielou_evenness_j));
+        assert!((0.0..=1.0).contains(&deg_audit.simpson_diversity_1_minus_d));
+        assert!(deg_audit.ecotype_structural_shannon_h > 0.5);
+
+        // Restore watershed and elevate wildlife near carrying capacity
+        for t in &mut tiles {
+            t.old_growth_maturity = 0.90;
+            t.canopy_biomass = 0.92;
+            t.native_understory = 0.88;
+            t.snag_cavity_density = 0.80;
+            if t.ecotype == Ecotype::RiparianSalmonCreek {
+                t.bda_lwd_level = 0.95;
+            }
+        }
+        let mut restored_pops = degraded_pops.clone();
+        for p in &mut restored_pops {
+            p.count = p.carrying_capacity * 0.90;
+        }
+        let res_audit = compute_watershed_biodiversity_audit(&tiles, &restored_pops);
+        assert_eq!(res_audit.secure_species_count, 6);
+        assert_eq!(res_audit.vulnerable_species_count, 0);
+        assert!(res_audit.pielou_evenness_j > 0.99);
+        assert!(res_audit.beaver_coho_synergy_score > deg_audit.beaver_coho_synergy_score + 10.0);
+        assert_eq!(res_audit.trophic_integrity_label, "Intact Old-Growth Trophic Web");
+
+        let csv = format_watershed_biodiversity_csv(&res_audit);
+        assert_eq!(csv.lines().count(), 7);
+        assert!(csv.starts_with("species_common,species_scientific,count"));
+
+        let json = format_watershed_biodiversity_json(&res_audit).expect("biodiversity json");
+        let parsed: WatershedBiodiversityAudit =
+            serde_json::from_str(&json).expect("parse biodiversity json");
+        assert_eq!(parsed.species.len(), 6);
+        assert_eq!(parsed.secure_species_count, 6);
+    }
 
     #[test]
     fn sync_and_step_visible_animals_prunes_agents_when_population_drops() {

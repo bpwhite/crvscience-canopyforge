@@ -16,10 +16,11 @@
 #![forbid(unsafe_code)]
 
 use crate::agents::{
-    build_initial_crews, compute_wildlife_recovery_score, initial_species_populations,
-    step_crews_and_drones, step_wildlife_populations, sync_and_step_visible_animals,
-    tile_world_center, CanopyLidarDrone, SpeciesPopulation, StewardCrew, VisibleAnimalAgent,
-    WildlifeSpecies,
+    build_initial_crews, compute_watershed_biodiversity_audit, compute_wildlife_recovery_score,
+    format_watershed_biodiversity_csv, format_watershed_biodiversity_json,
+    initial_species_populations, step_crews_and_drones, step_wildlife_populations,
+    sync_and_step_visible_animals, tile_world_center, CanopyLidarDrone, SpeciesPopulation,
+    StewardCrew, VisibleAnimalAgent, WildlifeSpecies,
 };
 use crate::camera::{CameraPreset, IsometricZoomCamera};
 use crate::ecology::{
@@ -68,6 +69,8 @@ pub enum CanopyPaletteAction {
     ExportConnectivityJson,
     ExportHydrologyCsv,
     ExportHydrologyJson,
+    ExportBiodiversityCsv,
+    ExportBiodiversityJson,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -740,6 +743,69 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_biodiversity_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Biodiversity export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_biodiversity_audit(&self.tiles, &self.populations);
+        let csv_path = std::path::Path::new(dir).join("canopyforge_biodiversity_viability.csv");
+        let csv = format_watershed_biodiversity_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Biodiversity CSV (H'={:.3}, Secure={}/{}, Beaver-Coho {:.1}/100) -> {}",
+                    audit.shannon_diversity_h,
+                    audit.secure_species_count,
+                    audit.species_count,
+                    audit.beaver_coho_synergy_score,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Biodiversity CSV export error: {err}");
+            }
+        }
+    }
+
+    pub fn export_biodiversity_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Biodiversity export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_biodiversity_audit(&self.tiles, &self.populations);
+        let json_path = std::path::Path::new(dir).join("canopyforge_biodiversity_viability.json");
+        match format_watershed_biodiversity_json(&audit) {
+            Ok(json) => match std::fs::write(&json_path, json) {
+                Ok(()) => {
+                    self.last_feedback_banner = format!(
+                        "Exported Biodiversity JSON (H'={:.3}, J'={:.3}, {}) -> {}",
+                        audit.shannon_diversity_h,
+                        audit.pielou_evenness_j,
+                        audit.trophic_integrity_label,
+                        json_path.display()
+                    );
+                }
+                Err(err) => {
+                    self.last_feedback_banner = format!("Biodiversity JSON export error: {err}");
+                }
+            },
+            Err(err) => {
+                self.last_feedback_banner = err;
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -771,6 +837,8 @@ impl CanopyForgeApp {
             ("Audit: Export Landscape Connectivity & Fuel Percolation (JSON)", "Audit", CanopyPaletteAction::ExportConnectivityJson),
             ("Audit: Export Hydrology & Stream Thermal Regime (CSV)", "Audit", CanopyPaletteAction::ExportHydrologyCsv),
             ("Audit: Export Hydrology & Stream Thermal Regime (JSON)", "Audit", CanopyPaletteAction::ExportHydrologyJson),
+            ("Audit: Export Wildlife Viability & Biodiversity (CSV)", "Audit", CanopyPaletteAction::ExportBiodiversityCsv),
+            ("Audit: Export Wildlife Viability & Biodiversity (JSON)", "Audit", CanopyPaletteAction::ExportBiodiversityJson),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -847,6 +915,12 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportHydrologyJson => {
                 self.export_hydrology_json_to_dir();
+            }
+            CanopyPaletteAction::ExportBiodiversityCsv => {
+                self.export_biodiversity_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportBiodiversityJson => {
+                self.export_biodiversity_json_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -1968,6 +2042,25 @@ impl CanopyForgeApp {
                         hydro_audit.canopy_interception_pct
                     ));
                     ui.separator();
+                    let bio_audit =
+                        compute_watershed_biodiversity_audit(&self.tiles, &self.populations);
+                    ui.strong(format!(
+                        "Wildlife Viability & Trophic Synergy: H' {:.3} | J' {:.3} | Secure {}/{} | {}",
+                        bio_audit.shannon_diversity_h,
+                        bio_audit.pielou_evenness_j,
+                        bio_audit.secure_species_count,
+                        bio_audit.species_count,
+                        bio_audit.trophic_integrity_label
+                    ));
+                    ui.small(format!(
+                        "Simpson 1-D {:.3} | Ecotype H' {:.3} | Canopy Complexity {:.2} | Owl-Squirrel {:.1}:1 | Beaver-Coho Synergy {:.1}/100",
+                        bio_audit.simpson_diversity_1_minus_d,
+                        bio_audit.ecotype_structural_shannon_h,
+                        bio_audit.vertical_canopy_complexity_idx,
+                        bio_audit.owl_squirrel_prey_ratio,
+                        bio_audit.beaver_coho_synergy_score
+                    ));
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
                             self.export_century_scorecard_to_dir();
@@ -1986,6 +2079,12 @@ impl CanopyForgeApp {
                         }
                         if ui.button("Export Hydrology JSON").clicked() {
                             self.export_hydrology_json_to_dir();
+                        }
+                        if ui.button("Export Biodiversity CSV").clicked() {
+                            self.export_biodiversity_csv_to_dir();
+                        }
+                        if ui.button("Export Biodiversity JSON").clicked() {
+                            self.export_biodiversity_json_to_dir();
                         }
                     });
                     if let Some(sc) = &self.last_scorecard {

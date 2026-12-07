@@ -18,11 +18,12 @@
 
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
 use canopyforge::{
-    compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
-    compute_watershed_hydrology_audit, export_century_scorecard_files,
-    format_watershed_carbon_csv, format_watershed_connectivity_csv,
-    format_watershed_connectivity_json, format_watershed_hydrology_csv,
-    format_watershed_hydrology_json,
+    compute_watershed_biodiversity_audit, compute_watershed_carbon_audit,
+    compute_watershed_connectivity_audit, compute_watershed_hydrology_audit,
+    export_century_scorecard_files, format_watershed_biodiversity_csv,
+    format_watershed_biodiversity_json, format_watershed_carbon_csv,
+    format_watershed_connectivity_csv, format_watershed_connectivity_json,
+    format_watershed_hydrology_csv, format_watershed_hydrology_json,
 };
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
@@ -82,6 +83,10 @@ enum Commands {
         export_hydrology_csv: Option<PathBuf>,
         #[arg(long)]
         export_hydrology_json: Option<PathBuf>,
+        #[arg(long)]
+        export_biodiversity_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_biodiversity_json: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -137,6 +142,8 @@ fn main() -> eframe::Result<()> {
             export_connectivity_json,
             export_hydrology_csv,
             export_hydrology_json,
+            export_biodiversity_csv,
+            export_biodiversity_json,
         } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
@@ -151,6 +158,8 @@ fn main() -> eframe::Result<()> {
                 app.climate_regime,
                 app.day_of_year,
             );
+            let bio_audit =
+                compute_watershed_biodiversity_audit(&app.tiles, &app.populations);
             println!(
                 "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Carbon: {:.0} tCO2e ({:.1}% fire-resilient, {:.1}% riparian refugia) | Next Grant: ${:.0}",
                 years,
@@ -179,6 +188,17 @@ fn main() -> eframe::Result<()> {
                 hydro_audit.bda_hyporheic_cooling_c,
                 hydro_audit.cold_water_refugia_pct,
                 hydro_audit.coho_thermal_suitability
+            );
+            println!(
+                "Wildlife Viability & Trophic Synergy: H'={:.3} | J'={:.3} | 1-D={:.3} | Secure={}/{} | Owl-Squirrel={:.1}:1 | Beaver-Coho={:.1}/100 ({})",
+                bio_audit.shannon_diversity_h,
+                bio_audit.pielou_evenness_j,
+                bio_audit.simpson_diversity_1_minus_d,
+                bio_audit.secure_species_count,
+                bio_audit.species_count,
+                bio_audit.owl_squirrel_prey_ratio,
+                bio_audit.beaver_coho_synergy_score,
+                bio_audit.trophic_integrity_label
             );
             for pop in &app.populations {
                 println!(
@@ -254,6 +274,35 @@ fn main() -> eframe::Result<()> {
                         }
                         println!(
                             "Exported Hydrology & Stream Thermal JSON to {}",
+                            json_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if let Some(csv_path) = export_biodiversity_csv {
+                let csv = format_watershed_biodiversity_csv(&bio_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Biodiversity CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "Exported Wildlife Viability & Biodiversity CSV to {}",
+                    csv_path.display()
+                );
+            }
+            if let Some(json_path) = export_biodiversity_json {
+                match format_watershed_biodiversity_json(&bio_audit) {
+                    Ok(json) => {
+                        if let Err(err) = fs::write(&json_path, json) {
+                            eprintln!("Biodiversity JSON export error: {err}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported Wildlife Viability & Biodiversity JSON to {}",
                             json_path.display()
                         );
                     }
@@ -392,6 +441,34 @@ mod tests {
                 assert_eq!(years, 5);
                 assert_eq!(export_hydrology_csv, Some(PathBuf::from("hydro.csv")));
                 assert_eq!(export_hydrology_json, Some(PathBuf::from("hydro.json")));
+            }
+            other => panic!("Expected Simulate command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_simulate_biodiversity_export_flags() {
+        let parsed = Cli::try_parse_from([
+            "canopyforge",
+            "simulate",
+            "--years",
+            "6",
+            "--export-biodiversity-csv",
+            "bio.csv",
+            "--export-biodiversity-json",
+            "bio.json",
+        ])
+        .expect("clap parses biodiversity export flags");
+        match parsed.command {
+            Some(Commands::Simulate {
+                years,
+                export_biodiversity_csv,
+                export_biodiversity_json,
+                ..
+            }) => {
+                assert_eq!(years, 6);
+                assert_eq!(export_biodiversity_csv, Some(PathBuf::from("bio.csv")));
+                assert_eq!(export_biodiversity_json, Some(PathBuf::from("bio.json")));
             }
             other => panic!("Expected Simulate command, got {:?}", other),
         }
