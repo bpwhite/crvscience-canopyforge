@@ -38,7 +38,8 @@ use crate::models_3d::{
 use crate::persistence::{SaveDatabase, SimulationSaveState};
 use crate::scorecard::{export_century_scorecard_files, CenturyRestorationScorecard};
 use crate::strategies::{
-    evaluate_and_apply_action, BudgetLedger, CompatibilityOutcome, RemediationAction,
+    compute_watershed_fire_roi_audit, evaluate_and_apply_action, format_watershed_fire_roi_csv,
+    format_watershed_fire_roi_json, BudgetLedger, CompatibilityOutcome, RemediationAction,
     StrategyPortfolio,
 };
 use crate::wgpu_renderer::{
@@ -71,6 +72,8 @@ pub enum CanopyPaletteAction {
     ExportHydrologyJson,
     ExportBiodiversityCsv,
     ExportBiodiversityJson,
+    ExportFireRoiCsv,
+    ExportFireRoiJson,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -806,6 +809,75 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_fire_roi_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Fire ROI export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_fire_roi_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let csv_path = std::path::Path::new(dir).join("canopyforge_fire_behavior_roi.csv");
+        let csv = format_watershed_fire_roi_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Fire Behavior & ROI CSV (IB={:.0} kW/m, Crown={:.1}%, Top={}) -> {}",
+                    audit.mean_byram_intensity_kw_m,
+                    audit.crown_hazard_pct,
+                    audit.top_priority_action,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Fire ROI CSV export error: {err}");
+            }
+        }
+    }
+
+    pub fn export_fire_roi_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Fire ROI export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_fire_roi_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let json_path = std::path::Path::new(dir).join("canopyforge_fire_behavior_roi.json");
+        match format_watershed_fire_roi_json(&audit) {
+            Ok(json) => match std::fs::write(&json_path, json) {
+                Ok(()) => {
+                    self.last_feedback_banner = format!(
+                        "Exported Fire Behavior & ROI JSON (Flame={:.2} m, Top={}) -> {}",
+                        audit.mean_flame_length_m,
+                        audit.top_priority_action,
+                        json_path.display()
+                    );
+                }
+                Err(err) => {
+                    self.last_feedback_banner = format!("Fire ROI JSON export error: {err}");
+                }
+            },
+            Err(err) => {
+                self.last_feedback_banner = err;
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -839,6 +911,8 @@ impl CanopyForgeApp {
             ("Audit: Export Hydrology & Stream Thermal Regime (JSON)", "Audit", CanopyPaletteAction::ExportHydrologyJson),
             ("Audit: Export Wildlife Viability & Biodiversity (CSV)", "Audit", CanopyPaletteAction::ExportBiodiversityCsv),
             ("Audit: Export Wildlife Viability & Biodiversity (JSON)", "Audit", CanopyPaletteAction::ExportBiodiversityJson),
+            ("Audit: Export Wildfire Byram/Van Wagner & Stewardship ROI (CSV)", "Audit", CanopyPaletteAction::ExportFireRoiCsv),
+            ("Audit: Export Wildfire Byram/Van Wagner & Stewardship ROI (JSON)", "Audit", CanopyPaletteAction::ExportFireRoiJson),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -921,6 +995,12 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportBiodiversityJson => {
                 self.export_biodiversity_json_to_dir();
+            }
+            CanopyPaletteAction::ExportFireRoiCsv => {
+                self.export_fire_roi_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportFireRoiJson => {
+                self.export_fire_roi_json_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -2061,6 +2141,26 @@ impl CanopyForgeApp {
                         bio_audit.beaver_coho_synergy_score
                     ));
                     ui.separator();
+                    let fire_roi = compute_watershed_fire_roi_audit(
+                        &self.tiles,
+                        self.climate_regime,
+                        self.day_of_year,
+                    );
+                    ui.strong(format!(
+                        "Wildfire Byram/Van Wagner & Stewardship ROI: Mean IB {:.0} kW/m | Flame {:.2} m | Crown Hazard {:.1}%",
+                        fire_roi.mean_byram_intensity_kw_m,
+                        fire_roi.mean_flame_length_m,
+                        fire_roi.crown_hazard_pct
+                    ));
+                    ui.small(format!(
+                        "Active Crown {} | Passive Torching {} | Surface-Safe {} | Top ROI Action: {} ({:.4} risk/$10k)",
+                        fire_roi.active_crown_sectors,
+                        fire_roi.passive_torching_sectors,
+                        fire_roi.surface_safe_sectors,
+                        fire_roi.top_priority_action,
+                        fire_roi.top_priority_burn_reduction_per_10k
+                    ));
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
                             self.export_century_scorecard_to_dir();
@@ -2085,6 +2185,12 @@ impl CanopyForgeApp {
                         }
                         if ui.button("Export Biodiversity JSON").clicked() {
                             self.export_biodiversity_json_to_dir();
+                        }
+                        if ui.button("Export Fire ROI CSV").clicked() {
+                            self.export_fire_roi_csv_to_dir();
+                        }
+                        if ui.button("Export Fire ROI JSON").clicked() {
+                            self.export_fire_roi_json_to_dir();
                         }
                     });
                     if let Some(sc) = &self.last_scorecard {

@@ -15,8 +15,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ecology::{Ecotype, Season, TileState};
+use crate::ecology::{compute_current_vpd_kpa, ClimateRegime, Ecotype, Season, TileState};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RemediationAction {
@@ -454,4 +455,295 @@ impl BudgetLedger {
         self.spent_manual_this_year = 0.0;
         record
     }
+}
+
+/// Van Wagner (1977) crown-fire transition regime classification for a watershed sector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FireRegimeClass {
+    SurfaceSafe,
+    PassiveTorching,
+    ActiveCrown,
+}
+
+impl FireRegimeClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SurfaceSafe => "Surface-Safe",
+            Self::PassiveTorching => "Passive Torching",
+            Self::ActiveCrown => "Active Crown",
+        }
+    }
+}
+
+/// Evaluates Byram (1959) fireline intensity `I_B` (`kW/m`), flame length `L_f` (`m`),
+/// Van Wagner (1977) crown-fire initiation threshold `I_0` (`kW/m`), and crown regime
+/// for a single PNW watershed sector at the given VPD (`kPa`).
+pub fn compute_sector_byram_and_crown(
+    tile: &TileState,
+    vpd_kpa: f32,
+) -> (f64, f64, f64, FireRegimeClass) {
+    // Heat yield H = 18,700 kJ/kg for PNW conifer litter & slash (Byram 1959)
+    const HEAT_YIELD_KJ_KG: f64 = 18_700.0;
+    let moist = f64::from(tile.soil_moisture.clamp(0.05, 1.0));
+    let ladder = f64::from(tile.ladder_fuels.clamp(0.0, 1.0));
+    let inv = f64::from(tile.invasive_cover.clamp(0.0, 1.0));
+    let og = f64::from(tile.old_growth_maturity.clamp(0.0, 1.0));
+    let bda = f64::from(tile.bda_lwd_level.clamp(0.0, 1.0));
+    let vpd = f64::from(vpd_kpa.clamp(0.15, 4.5));
+
+    // Available surface + ladder fuel load w (kg/m^2), dampened in wetted riparian creek corridors
+    let riparian_damp = if tile.ecotype == Ecotype::RiparianSalmonCreek {
+        (0.28 - 0.16 * bda).clamp(0.08, 0.30)
+    } else {
+        1.0
+    };
+    let w_kg_m2 = (0.35 + 1.85 * ladder + 0.65 * inv) * riparian_damp;
+
+    // Rothermel-calibrated rate of spread r (m/s)
+    let dryness = (1.15 - 0.85 * moist).clamp(0.12, 1.10);
+    let vpd_drive = (vpd / 1.45).powf(1.25).clamp(0.15, 3.4);
+    let r_m_s = (0.014 + 0.085 * ladder + 0.032 * inv) * dryness * vpd_drive * riparian_damp;
+
+    let byram_kw_m = (HEAT_YIELD_KJ_KG * w_kg_m2 * r_m_s).max(0.0);
+    let flame_len_m = if byram_kw_m > 0.0 {
+        0.0775 * byram_kw_m.powf(0.46)
+    } else {
+        0.0
+    };
+
+    // Van Wagner (1977) crown-fire initiation threshold I_0 = (0.010 * CBH * (460 + 25.9 * M_f))^1.5
+    // Canopy base height CBH (m): high in open old-growth (8-16 m), low in ladder-choked plantations (1.2-4 m)
+    let cbh_m = (1.5 + 12.5 * og - 6.5 * ladder).clamp(1.0, 16.0);
+    // Foliar moisture content M_f (%): ~85% in severe drought to ~135% in moist maritime/BDA zones
+    let foliar_moisture_pct = (82.0 + 48.0 * moist + 10.0 * bda).clamp(75.0, 145.0);
+    let i0_kw_m = (0.010 * cbh_m * (460.0 + 25.9 * foliar_moisture_pct)).powf(1.5);
+
+    let regime = if byram_kw_m >= i0_kw_m * 1.45 && tile.canopy_biomass >= 0.35 {
+        FireRegimeClass::ActiveCrown
+    } else if byram_kw_m >= i0_kw_m * 0.75 && tile.canopy_biomass >= 0.25 {
+        FireRegimeClass::PassiveTorching
+    } else {
+        FireRegimeClass::SurfaceSafe
+    };
+    (byram_kw_m, flame_len_m, i0_kw_m, regime)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRoiRow {
+    pub action_name: String,
+    pub short_name: String,
+    pub cost_per_tile_usd: f64,
+    pub eligible_tiles: usize,
+    pub neutral_tiles: usize,
+    pub total_cost_usd: f64,
+    pub total_ecological_gain: f64,
+    pub mean_burn_risk_reduction_pct: f64,
+    pub total_byram_reduction_kw_m: f64,
+    pub crown_sectors_mitigated: usize,
+    pub burn_risk_reduction_per_10k: f64,
+    pub ecological_gain_per_10k: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatershedFireRoiAudit {
+    pub schema_version: String,
+    pub climate_regime: String,
+    pub season: String,
+    pub day_of_year: f32,
+    pub current_vpd_kpa: f32,
+    pub total_sectors: usize,
+    pub mean_byram_intensity_kw_m: f64,
+    pub max_byram_intensity_kw_m: f64,
+    pub mean_flame_length_m: f64,
+    pub mean_crown_threshold_i0_kw_m: f64,
+    pub surface_safe_sectors: usize,
+    pub passive_torching_sectors: usize,
+    pub active_crown_sectors: usize,
+    pub crown_hazard_pct: f64,
+    pub top_priority_action: String,
+    pub top_priority_burn_reduction_per_10k: f64,
+    pub action_roi: Vec<ActionRoiRow>,
+}
+
+/// Computes watershed-wide Byram (1959) fireline intensity, Van Wagner (1977) crown-fire
+/// transition census, and non-punitive Stewardship Action ROI across all 7 remediation tools.
+pub fn compute_watershed_fire_roi_audit(
+    tiles: &[TileState],
+    climate_regime: ClimateRegime,
+    day_of_year: f32,
+) -> WatershedFireRoiAudit {
+    let season = Season::from_day_of_year(day_of_year);
+    let vpd = compute_current_vpd_kpa(day_of_year, climate_regime);
+    let total_sectors = tiles.len();
+
+    let mut sum_ib = 0.0_f64;
+    let mut max_ib = 0.0_f64;
+    let mut sum_fl = 0.0_f64;
+    let mut sum_i0 = 0.0_f64;
+    let mut surface_n = 0_usize;
+    let mut passive_n = 0_usize;
+    let mut active_n = 0_usize;
+
+    let mut baseline_metrics = Vec::with_capacity(total_sectors);
+    for t in tiles {
+        let (ib, fl, i0, reg) = compute_sector_byram_and_crown(t, vpd);
+        sum_ib += ib;
+        if ib > max_ib {
+            max_ib = ib;
+        }
+        sum_fl += fl;
+        sum_i0 += i0;
+        match reg {
+            FireRegimeClass::SurfaceSafe => surface_n += 1,
+            FireRegimeClass::PassiveTorching => passive_n += 1,
+            FireRegimeClass::ActiveCrown => active_n += 1,
+        }
+        baseline_metrics.push((ib, reg));
+    }
+
+    let denom = total_sectors.max(1) as f64;
+    let mut action_roi = Vec::with_capacity(RemediationAction::ALL_MANUAL.len());
+
+    for &action in &RemediationAction::ALL_MANUAL {
+        let cost_tile = action.cost_per_tile();
+        let mut eligible = 0_usize;
+        let mut neutral = 0_usize;
+        let mut eco_gain = 0.0_f64;
+        let mut burn_red_sum = 0.0_f64;
+        let mut byram_red_sum = 0.0_f64;
+        let mut crown_mitigated = 0_usize;
+
+        for (idx, t) in tiles.iter().enumerate() {
+            let mut probe = t.clone();
+            match evaluate_and_apply_action(action, &mut probe, season, vpd, false) {
+                CompatibilityOutcome::EffectiveSuccess { ecological_gain, .. } => {
+                    eligible += 1;
+                    eco_gain += f64::from(ecological_gain.max(0.0));
+                    let d_burn = f64::from((t.burn_risk - probe.burn_risk).max(0.0));
+                    burn_red_sum += d_burn;
+                    let (ib_after, _, _, reg_after) = compute_sector_byram_and_crown(&probe, vpd);
+                    let (ib_before, reg_before) = baseline_metrics[idx];
+                    byram_red_sum += (ib_before - ib_after).max(0.0);
+                    let was_crown = !matches!(reg_before, FireRegimeClass::SurfaceSafe);
+                    let now_safe = matches!(reg_after, FireRegimeClass::SurfaceSafe)
+                        || (matches!(reg_before, FireRegimeClass::ActiveCrown)
+                            && matches!(reg_after, FireRegimeClass::PassiveTorching));
+                    if was_crown && now_safe {
+                        crown_mitigated += 1;
+                    }
+                }
+                CompatibilityOutcome::NoEffectNeutral { .. } => {
+                    neutral += 1;
+                }
+            }
+        }
+
+        let total_cost = (eligible as f64) * cost_tile;
+        let mean_burn_red_pct = (burn_red_sum / denom) * 100.0;
+        let burn_per_10k = if total_cost > 0.0 {
+            (burn_red_sum / total_cost) * 10_000.0
+        } else {
+            0.0
+        };
+        let eco_per_10k = if total_cost > 0.0 {
+            (eco_gain / total_cost) * 10_000.0
+        } else {
+            0.0
+        };
+
+        action_roi.push(ActionRoiRow {
+            action_name: action.label().to_string(),
+            short_name: action.short_label().to_string(),
+            cost_per_tile_usd: cost_tile,
+            eligible_tiles: eligible,
+            neutral_tiles: neutral,
+            total_cost_usd: total_cost,
+            total_ecological_gain: (eco_gain * 1000.0).round() / 1000.0,
+            mean_burn_risk_reduction_pct: (mean_burn_red_pct * 1000.0).round() / 1000.0,
+            total_byram_reduction_kw_m: (byram_red_sum * 10.0).round() / 10.0,
+            crown_sectors_mitigated: crown_mitigated,
+            burn_risk_reduction_per_10k: (burn_per_10k * 10_000.0).round() / 10_000.0,
+            ecological_gain_per_10k: (eco_per_10k * 10_000.0).round() / 10_000.0,
+        });
+    }
+
+    action_roi.sort_by(|a, b| {
+        b.burn_risk_reduction_per_10k
+            .total_cmp(&a.burn_risk_reduction_per_10k)
+            .then_with(|| b.ecological_gain_per_10k.total_cmp(&a.ecological_gain_per_10k))
+    });
+
+    let (top_action, top_burn_10k) = action_roi
+        .first()
+        .map(|r| (r.short_name.clone(), r.burn_risk_reduction_per_10k))
+        .unwrap_or_else(|| ("None".to_string(), 0.0));
+
+    let crown_hazard_pct = ((passive_n + active_n) as f64 / denom) * 100.0;
+
+    WatershedFireRoiAudit {
+        schema_version: "canopyforge-fire-roi-audit/v1".to_string(),
+        climate_regime: climate_regime.label().to_string(),
+        season: season.label().to_string(),
+        day_of_year,
+        current_vpd_kpa: (vpd * 1000.0).round() / 1000.0,
+        total_sectors,
+        mean_byram_intensity_kw_m: ((sum_ib / denom) * 10.0).round() / 10.0,
+        max_byram_intensity_kw_m: (max_ib * 10.0).round() / 10.0,
+        mean_flame_length_m: ((sum_fl / denom) * 100.0).round() / 100.0,
+        mean_crown_threshold_i0_kw_m: ((sum_i0 / denom) * 10.0).round() / 10.0,
+        surface_safe_sectors: surface_n,
+        passive_torching_sectors: passive_n,
+        active_crown_sectors: active_n,
+        crown_hazard_pct: (crown_hazard_pct * 100.0).round() / 100.0,
+        top_priority_action: top_action,
+        top_priority_burn_reduction_per_10k: top_burn_10k,
+        action_roi,
+    }
+}
+
+pub fn format_watershed_fire_roi_json(audit: &WatershedFireRoiAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Failed serializing fire ROI audit JSON: {e}"))
+}
+
+pub fn format_watershed_fire_roi_csv(audit: &WatershedFireRoiAudit) -> String {
+    let mut out = String::from(
+        "record_type,action_short,action_label,cost_per_tile_usd,eligible_tiles,neutral_tiles,total_cost_usd,total_ecological_gain,mean_burn_risk_reduction_pct,total_byram_reduction_kw_m,crown_sectors_mitigated,burn_risk_reduction_per_10k,ecological_gain_per_10k\n",
+    );
+    let _ = writeln!(
+        out,
+        "BASIN_SUMMARY,\"{}\",\"{} | VPD={:.2} kPa | Mean IB={:.1} kW/m | Flame={:.2} m | CrownHazard={:.1}%\",0,{},{},0,{:.3},{:.3},{:.1},{},{:.4},0.0000",
+        audit.top_priority_action.replace('"', "\"\""),
+        audit.climate_regime.replace('"', "\"\""),
+        audit.current_vpd_kpa,
+        audit.mean_byram_intensity_kw_m,
+        audit.mean_flame_length_m,
+        audit.crown_hazard_pct,
+        audit.surface_safe_sectors,
+        audit.passive_torching_sectors + audit.active_crown_sectors,
+        audit.mean_crown_threshold_i0_kw_m,
+        audit.crown_hazard_pct,
+        audit.max_byram_intensity_kw_m,
+        audit.active_crown_sectors,
+        audit.top_priority_burn_reduction_per_10k
+    );
+    for r in &audit.action_roi {
+        let _ = writeln!(
+            out,
+            "ACTION_ROI,\"{}\",\"{}\",{:.0},{},{},{:.0},{:.3},{:.3},{:.1},{},{:.4},{:.4}",
+            r.short_name.replace('"', "\"\""),
+            r.action_name.replace('"', "\"\""),
+            r.cost_per_tile_usd,
+            r.eligible_tiles,
+            r.neutral_tiles,
+            r.total_cost_usd,
+            r.total_ecological_gain,
+            r.mean_burn_risk_reduction_pct,
+            r.total_byram_reduction_kw_m,
+            r.crown_sectors_mitigated,
+            r.burn_risk_reduction_per_10k,
+            r.ecological_gain_per_10k
+        );
+    }
+    out
 }

@@ -19,11 +19,13 @@
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
 use canopyforge::{
     compute_watershed_biodiversity_audit, compute_watershed_carbon_audit,
-    compute_watershed_connectivity_audit, compute_watershed_hydrology_audit,
-    export_century_scorecard_files, format_watershed_biodiversity_csv,
-    format_watershed_biodiversity_json, format_watershed_carbon_csv,
-    format_watershed_connectivity_csv, format_watershed_connectivity_json,
-    format_watershed_hydrology_csv, format_watershed_hydrology_json,
+    compute_watershed_connectivity_audit, compute_watershed_fire_roi_audit,
+    compute_watershed_hydrology_audit, export_century_scorecard_files,
+    format_watershed_biodiversity_csv, format_watershed_biodiversity_json,
+    format_watershed_carbon_csv, format_watershed_connectivity_csv,
+    format_watershed_connectivity_json, format_watershed_fire_roi_csv,
+    format_watershed_fire_roi_json, format_watershed_hydrology_csv,
+    format_watershed_hydrology_json,
 };
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
@@ -87,6 +89,10 @@ enum Commands {
         export_biodiversity_csv: Option<PathBuf>,
         #[arg(long)]
         export_biodiversity_json: Option<PathBuf>,
+        #[arg(long)]
+        export_fire_roi_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_fire_roi_json: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -144,6 +150,8 @@ fn main() -> eframe::Result<()> {
             export_hydrology_json,
             export_biodiversity_csv,
             export_biodiversity_json,
+            export_fire_roi_csv,
+            export_fire_roi_json,
         } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
@@ -160,6 +168,11 @@ fn main() -> eframe::Result<()> {
             );
             let bio_audit =
                 compute_watershed_biodiversity_audit(&app.tiles, &app.populations);
+            let fire_roi_audit = compute_watershed_fire_roi_audit(
+                &app.tiles,
+                app.climate_regime,
+                app.day_of_year,
+            );
             println!(
                 "Completed {} simulated PNW watershed years | ERI: {:.2}/100 | Carbon: {:.0} tCO2e ({:.1}% fire-resilient, {:.1}% riparian refugia) | Next Grant: ${:.0}",
                 years,
@@ -199,6 +212,17 @@ fn main() -> eframe::Result<()> {
                 bio_audit.owl_squirrel_prey_ratio,
                 bio_audit.beaver_coho_synergy_score,
                 bio_audit.trophic_integrity_label
+            );
+            println!(
+                "Wildfire Byram/Van Wagner & Stewardship ROI: Mean IB={:.1} kW/m (Max {:.1}) | Flame={:.2} m | Crown Hazard={:.1}% (Active={}, Passive={}) | Top ROI={} ({:.4}/$10k)",
+                fire_roi_audit.mean_byram_intensity_kw_m,
+                fire_roi_audit.max_byram_intensity_kw_m,
+                fire_roi_audit.mean_flame_length_m,
+                fire_roi_audit.crown_hazard_pct,
+                fire_roi_audit.active_crown_sectors,
+                fire_roi_audit.passive_torching_sectors,
+                fire_roi_audit.top_priority_action,
+                fire_roi_audit.top_priority_burn_reduction_per_10k
             );
             for pop in &app.populations {
                 println!(
@@ -303,6 +327,35 @@ fn main() -> eframe::Result<()> {
                         }
                         println!(
                             "Exported Wildlife Viability & Biodiversity JSON to {}",
+                            json_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if let Some(csv_path) = export_fire_roi_csv {
+                let csv = format_watershed_fire_roi_csv(&fire_roi_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Fire ROI CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "Exported Wildfire Behavior & Stewardship ROI CSV to {}",
+                    csv_path.display()
+                );
+            }
+            if let Some(json_path) = export_fire_roi_json {
+                match format_watershed_fire_roi_json(&fire_roi_audit) {
+                    Ok(json) => {
+                        if let Err(err) = fs::write(&json_path, json) {
+                            eprintln!("Fire ROI JSON export error: {err}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported Wildfire Behavior & Stewardship ROI JSON to {}",
                             json_path.display()
                         );
                     }
@@ -469,6 +522,34 @@ mod tests {
                 assert_eq!(years, 6);
                 assert_eq!(export_biodiversity_csv, Some(PathBuf::from("bio.csv")));
                 assert_eq!(export_biodiversity_json, Some(PathBuf::from("bio.json")));
+            }
+            other => panic!("Expected Simulate command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_simulate_fire_roi_export_flags() {
+        let parsed = Cli::try_parse_from([
+            "canopyforge",
+            "simulate",
+            "--years",
+            "7",
+            "--export-fire-roi-csv",
+            "fire_roi.csv",
+            "--export-fire-roi-json",
+            "fire_roi.json",
+        ])
+        .expect("clap parses fire ROI export flags");
+        match parsed.command {
+            Some(Commands::Simulate {
+                years,
+                export_fire_roi_csv,
+                export_fire_roi_json,
+                ..
+            }) => {
+                assert_eq!(years, 7);
+                assert_eq!(export_fire_roi_csv, Some(PathBuf::from("fire_roi.csv")));
+                assert_eq!(export_fire_roi_json, Some(PathBuf::from("fire_roi.json")));
             }
             other => panic!("Expected Simulate command, got {:?}", other),
         }

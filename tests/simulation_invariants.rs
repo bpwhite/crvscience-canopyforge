@@ -22,8 +22,12 @@ use canopyforge::agents::{
 use canopyforge::app::{CanopyForgeApp, CanopyPaletteAction};
 use canopyforge::ecology::{
     build_initial_watershed, compute_watershed_connectivity_audit,
-    format_watershed_connectivity_csv, format_watershed_connectivity_json, Ecotype, Season,
-    WatershedConnectivityAudit,
+    format_watershed_connectivity_csv, format_watershed_connectivity_json, ClimateRegime, Ecotype,
+    Season, WatershedConnectivityAudit,
+};
+use canopyforge::strategies::{
+    compute_watershed_fire_roi_audit, format_watershed_fire_roi_csv,
+    format_watershed_fire_roi_json, WatershedFireRoiAudit,
 };
 use canopyforge::persistence::SaveDatabase;
 use canopyforge::scorecard::{
@@ -551,5 +555,69 @@ fn palette_exports_connectivity_csv_and_json() {
     assert!(csv.contains("east_west_fire_percolation_span_pct"));
     let json = std::fs::read_to_string(&json_path).expect("read connectivity json");
     assert!(json.contains("\"effective_mesh_size_ha\""));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn fire_roi_audit_scales_with_drought_and_ranks_stewardship_actions() {
+    let mut rng = ChaCha8Rng::seed_from_u64(2026);
+    let tiles = build_initial_watershed(&mut rng);
+    let normal = compute_watershed_fire_roi_audit(&tiles, ClimateRegime::NormalMaritime, 145.0);
+    let drought =
+        compute_watershed_fire_roi_audit(&tiles, ClimateRegime::SevereVpdDrought, 145.0);
+
+    assert_eq!(normal.total_sectors, 256);
+    assert_eq!(
+        normal.surface_safe_sectors
+            + normal.passive_torching_sectors
+            + normal.active_crown_sectors,
+        256
+    );
+    assert_eq!(normal.action_roi.len(), 7);
+    assert!(
+        drought.mean_byram_intensity_kw_m > normal.mean_byram_intensity_kw_m * 1.4,
+        "Severe drought must raise Byram fireline intensity ({} vs {})",
+        drought.mean_byram_intensity_kw_m,
+        normal.mean_byram_intensity_kw_m
+    );
+    assert!(drought.mean_flame_length_m > normal.mean_flame_length_m);
+    assert!(drought.crown_hazard_pct >= normal.crown_hazard_pct);
+
+    // Actions must be ranked descending by burn_risk_reduction_per_10k
+    for w in drought.action_roi.windows(2) {
+        assert!(w[0].burn_risk_reduction_per_10k >= w[1].burn_risk_reduction_per_10k);
+    }
+
+    let csv = format_watershed_fire_roi_csv(&drought);
+    assert_eq!(csv.lines().count(), 9); // header + BASIN_SUMMARY + 7 actions
+    assert!(csv.contains("BASIN_SUMMARY"));
+    assert!(csv.contains("ACTION_ROI"));
+
+    let json = format_watershed_fire_roi_json(&drought).expect("fire roi json");
+    let parsed: WatershedFireRoiAudit = serde_json::from_str(&json).expect("parse fire roi json");
+    assert_eq!(parsed.schema_version, "canopyforge-fire-roi-audit/v1");
+    assert_eq!(parsed.action_roi.len(), 7);
+}
+
+#[test]
+fn palette_exports_fire_roi_csv_and_json() {
+    let mut app = CanopyForgeApp::new_simulation(2026, None);
+    app.day_of_year = 145.0;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "canopyforge_fire_roi_palette_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    app.export_dir_input = tmp_dir.display().to_string();
+    app.execute_palette_action(CanopyPaletteAction::ExportFireRoiCsv);
+    app.execute_palette_action(CanopyPaletteAction::ExportFireRoiJson);
+    let csv_path = tmp_dir.join("canopyforge_fire_behavior_roi.csv");
+    let json_path = tmp_dir.join("canopyforge_fire_behavior_roi.json");
+    assert!(csv_path.exists());
+    assert!(json_path.exists());
+    let csv = std::fs::read_to_string(&csv_path).expect("read fire roi csv");
+    assert!(csv.contains("burn_risk_reduction_per_10k"));
+    let json = std::fs::read_to_string(&json_path).expect("read fire roi json");
+    assert!(json.contains("\"mean_byram_intensity_kw_m\""));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

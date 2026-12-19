@@ -42,3 +42,8 @@ pub use scorecard::{
     format_century_scorecard_csv, CenturyRestorationScorecard, ScenarioPresetKind,
     WatershedScenarioResult,
 };
+pub use strategies::{
+    compute_sector_byram_and_crown, compute_watershed_fire_roi_audit,
+    format_watershed_fire_roi_csv, format_watershed_fire_roi_json, ActionRoiRow, FireRegimeClass,
+    WatershedFireRoiAudit,
+};
