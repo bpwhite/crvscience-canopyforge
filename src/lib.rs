@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod allometry;
 pub mod app;
 pub mod camera;
 pub mod ecology;
@@ -29,6 +30,11 @@ pub mod wgpu_renderer;
 pub use agents::{
     compute_watershed_biodiversity_audit, format_watershed_biodiversity_csv,
     format_watershed_biodiversity_json, SpeciesViabilityRow, WatershedBiodiversityAudit,
+};
+pub use allometry::{
+    compute_sector_allometry, compute_watershed_allometry_audit, format_watershed_allometry_csv,
+    format_watershed_allometry_json, EcotypeAllometryRow, OgsiStructuralClass, ReinekeDensityClass,
+    SectorAllometryMetrics, WatershedAllometryAudit,
 };
 pub use ecology::{
     compute_watershed_carbon_audit, compute_watershed_connectivity_audit,

@@ -22,6 +22,10 @@ use crate::agents::{
     sync_and_step_visible_animals, tile_world_center, CanopyLidarDrone, SpeciesPopulation,
     StewardCrew, VisibleAnimalAgent, WildlifeSpecies,
 };
+use crate::allometry::{
+    compute_watershed_allometry_audit, format_watershed_allometry_csv,
+    format_watershed_allometry_json,
+};
 use crate::camera::{CameraPreset, IsometricZoomCamera};
 use crate::ecology::{
     build_initial_watershed, compute_current_vpd_kpa, compute_watershed_carbon_audit,
@@ -74,6 +78,8 @@ pub enum CanopyPaletteAction {
     ExportBiodiversityJson,
     ExportFireRoiCsv,
     ExportFireRoiJson,
+    ExportAllometryCsv,
+    ExportAllometryJson,
     OpenJsonSchema,
     QuickSaveSqlite,
 }
@@ -878,6 +884,76 @@ impl CanopyForgeApp {
         }
     }
 
+    pub fn export_allometry_csv_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Allometry export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_allometry_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let csv_path = std::path::Path::new(dir).join("canopyforge_stand_allometry_ogsi.csv");
+        let csv = format_watershed_allometry_csv(&audit);
+        match std::fs::write(&csv_path, csv) {
+            Ok(()) => {
+                self.last_feedback_banner = format!(
+                    "Exported Stand Allometry & OGSI CSV (QMD={:.1} cm, RD={:.1}%, OGSI={:.1}) -> {}",
+                    audit.mean_qmd_cm,
+                    audit.mean_relative_density * 100.0,
+                    audit.mean_ogsi_score,
+                    csv_path.display()
+                );
+            }
+            Err(err) => {
+                self.last_feedback_banner = format!("Allometry CSV export error: {err}");
+            }
+        }
+    }
+
+    pub fn export_allometry_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            "exports"
+        } else {
+            self.export_dir_input.trim()
+        };
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.last_feedback_banner = format!("Allometry export dir error: {err}");
+            return;
+        }
+        let audit = compute_watershed_allometry_audit(
+            &self.tiles,
+            self.climate_regime,
+            self.day_of_year,
+        );
+        let json_path = std::path::Path::new(dir).join("canopyforge_stand_allometry_ogsi.json");
+        match format_watershed_allometry_json(&audit) {
+            Ok(json) => match std::fs::write(&json_path, json) {
+                Ok(()) => {
+                    self.last_feedback_banner = format!(
+                        "Exported Stand Allometry & Valuation JSON (OGSI={:.1}, BCR={:.2}x, 50yr NPV=${:.2}M) -> {}",
+                        audit.mean_ogsi_score,
+                        audit.annual_stewardship_bcr,
+                        audit.ecosystem_services_npv_50yr_usd / 1_000_000.0,
+                        json_path.display()
+                    );
+                }
+                Err(err) => {
+                    self.last_feedback_banner = format!("Allometry JSON export error: {err}");
+                }
+            },
+            Err(err) => {
+                self.last_feedback_banner = err;
+            }
+        }
+    }
+
     pub fn palette_commands() -> Vec<(&'static str, &'static str, CanopyPaletteAction)> {
         vec![
             ("Ecotype: Remnant Old-Growth Core", "Ecotypes", CanopyPaletteAction::JumpEcotype(Ecotype::OldGrowthCore)),
@@ -913,6 +989,8 @@ impl CanopyForgeApp {
             ("Audit: Export Wildlife Viability & Biodiversity (JSON)", "Audit", CanopyPaletteAction::ExportBiodiversityJson),
             ("Audit: Export Wildfire Byram/Van Wagner & Stewardship ROI (CSV)", "Audit", CanopyPaletteAction::ExportFireRoiCsv),
             ("Audit: Export Wildfire Byram/Van Wagner & Stewardship ROI (JSON)", "Audit", CanopyPaletteAction::ExportFireRoiJson),
+            ("Audit: Export Stand Allometry, Reineke SDI, NWFP OGSI & Valuation (CSV)", "Audit", CanopyPaletteAction::ExportAllometryCsv),
+            ("Audit: Export Stand Allometry, Reineke SDI, NWFP OGSI & Valuation (JSON)", "Audit", CanopyPaletteAction::ExportAllometryJson),
             ("Export: 100-Year Watershed Scenario Scorecard (JSON + CSV)", "Exports", CanopyPaletteAction::ExportCenturyScorecard),
             ("Export: Open Save JSON Schema Modal", "Exports", CanopyPaletteAction::OpenJsonSchema),
             ("Save: Quicksave Watershed to SQLite WAL", "Exports", CanopyPaletteAction::QuickSaveSqlite),
@@ -1001,6 +1079,12 @@ impl CanopyForgeApp {
             }
             CanopyPaletteAction::ExportFireRoiJson => {
                 self.export_fire_roi_json_to_dir();
+            }
+            CanopyPaletteAction::ExportAllometryCsv => {
+                self.export_allometry_csv_to_dir();
+            }
+            CanopyPaletteAction::ExportAllometryJson => {
+                self.export_allometry_json_to_dir();
             }
             CanopyPaletteAction::OpenJsonSchema => {
                 self.json_buffer = self
@@ -2161,6 +2245,30 @@ impl CanopyForgeApp {
                         fire_roi.top_priority_burn_reduction_per_10k
                     ));
                     ui.separator();
+                    let allom = compute_watershed_allometry_audit(
+                        &self.tiles,
+                        self.climate_regime,
+                        self.day_of_year,
+                    );
+                    ui.strong(format!(
+                        "Stand Allometry, NWFP OGSI & Natural Capital: QMD {:.1} cm | BA {:.1} m²/ha | Reineke RD {:.1}% | OGSI {:.1}/100",
+                        allom.mean_qmd_cm,
+                        allom.mean_basal_area_m2_ha,
+                        allom.mean_relative_density * 100.0,
+                        allom.mean_ogsi_score
+                    ));
+                    ui.small(format!(
+                        "OGSI Old-Growth {} ha | Overstocked (RD>=70%) {} ha | Snags {:.1}/ha | CWD {:.0} m³ | EcoServices ${:.0}/yr (BCR {:.2}x, 50-yr NPV ${:.2}M; EPA SCC ${:.2}M)",
+                        allom.ogsi_old_growth_sectors,
+                        allom.overstocked_sectors,
+                        allom.mean_large_snags_per_ha,
+                        allom.total_cwd_volume_m3,
+                        allom.annual_ecosystem_services_total_usd,
+                        allom.annual_stewardship_bcr,
+                        allom.ecosystem_services_npv_50yr_usd / 1_000_000.0,
+                        allom.carbon_stock_value_epa190_usd / 1_000_000.0
+                    ));
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export 100-Year Scenario Scorecard (JSON + CSV)").clicked() {
                             self.export_century_scorecard_to_dir();
@@ -2191,6 +2299,12 @@ impl CanopyForgeApp {
                         }
                         if ui.button("Export Fire ROI JSON").clicked() {
                             self.export_fire_roi_json_to_dir();
+                        }
+                        if ui.button("Export Allometry & OGSI CSV").clicked() {
+                            self.export_allometry_csv_to_dir();
+                        }
+                        if ui.button("Export Allometry & OGSI JSON").clicked() {
+                            self.export_allometry_json_to_dir();
                         }
                     });
                     if let Some(sc) = &self.last_scorecard {

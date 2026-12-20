@@ -18,14 +18,15 @@
 
 use canopyforge::app::{render_headless_screenshot, CanopyForgeApp};
 use canopyforge::{
-    compute_watershed_biodiversity_audit, compute_watershed_carbon_audit,
-    compute_watershed_connectivity_audit, compute_watershed_fire_roi_audit,
-    compute_watershed_hydrology_audit, export_century_scorecard_files,
-    format_watershed_biodiversity_csv, format_watershed_biodiversity_json,
-    format_watershed_carbon_csv, format_watershed_connectivity_csv,
-    format_watershed_connectivity_json, format_watershed_fire_roi_csv,
-    format_watershed_fire_roi_json, format_watershed_hydrology_csv,
-    format_watershed_hydrology_json,
+    compute_watershed_allometry_audit, compute_watershed_biodiversity_audit,
+    compute_watershed_carbon_audit, compute_watershed_connectivity_audit,
+    compute_watershed_fire_roi_audit, compute_watershed_hydrology_audit,
+    export_century_scorecard_files, format_watershed_allometry_csv,
+    format_watershed_allometry_json, format_watershed_biodiversity_csv,
+    format_watershed_biodiversity_json, format_watershed_carbon_csv,
+    format_watershed_connectivity_csv, format_watershed_connectivity_json,
+    format_watershed_fire_roi_csv, format_watershed_fire_roi_json,
+    format_watershed_hydrology_csv, format_watershed_hydrology_json,
 };
 use canopyforge::icon::app_egui_icon;
 use clap::{Parser, Subcommand};
@@ -93,6 +94,10 @@ enum Commands {
         export_fire_roi_csv: Option<PathBuf>,
         #[arg(long)]
         export_fire_roi_json: Option<PathBuf>,
+        #[arg(long)]
+        export_allometry_csv: Option<PathBuf>,
+        #[arg(long)]
+        export_allometry_json: Option<PathBuf>,
     },
     /// Run 100-year watershed scenario comparison (Passive vs Balanced vs Severe Drought) and export JSON/CSV scorecard
     Scorecard {
@@ -152,6 +157,8 @@ fn main() -> eframe::Result<()> {
             export_biodiversity_json,
             export_fire_roi_csv,
             export_fire_roi_json,
+            export_allometry_csv,
+            export_allometry_json,
         } => {
             let mut app = CanopyForgeApp::new_simulation(cli.seed, None);
             app.sim_speed_mult = 10.0;
@@ -169,6 +176,11 @@ fn main() -> eframe::Result<()> {
             let bio_audit =
                 compute_watershed_biodiversity_audit(&app.tiles, &app.populations);
             let fire_roi_audit = compute_watershed_fire_roi_audit(
+                &app.tiles,
+                app.climate_regime,
+                app.day_of_year,
+            );
+            let allom_audit = compute_watershed_allometry_audit(
                 &app.tiles,
                 app.climate_regime,
                 app.day_of_year,
@@ -223,6 +235,18 @@ fn main() -> eframe::Result<()> {
                 fire_roi_audit.passive_torching_sectors,
                 fire_roi_audit.top_priority_action,
                 fire_roi_audit.top_priority_burn_reduction_per_10k
+            );
+            println!(
+                "Stand Allometry, NWFP OGSI & Ecosystem Valuation: QMD={:.1} cm | BA={:.1} m^2/ha | Reineke RD={:.1}% (Overstocked={}) | OGSI={:.1}/100 (OG={} ha) | EcoServices=${:.0}/yr (BCR={:.2}x, 50yr NPV=${:.2}M)",
+                allom_audit.mean_qmd_cm,
+                allom_audit.mean_basal_area_m2_ha,
+                allom_audit.mean_relative_density * 100.0,
+                allom_audit.overstocked_sectors,
+                allom_audit.mean_ogsi_score,
+                allom_audit.ogsi_old_growth_sectors,
+                allom_audit.annual_ecosystem_services_total_usd,
+                allom_audit.annual_stewardship_bcr,
+                allom_audit.ecosystem_services_npv_50yr_usd / 1_000_000.0
             );
             for pop in &app.populations {
                 println!(
@@ -356,6 +380,35 @@ fn main() -> eframe::Result<()> {
                         }
                         println!(
                             "Exported Wildfire Behavior & Stewardship ROI JSON to {}",
+                            json_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if let Some(csv_path) = export_allometry_csv {
+                let csv = format_watershed_allometry_csv(&allom_audit);
+                if let Err(err) = fs::write(&csv_path, csv) {
+                    eprintln!("Allometry CSV export error: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "Exported Stand Allometry, OGSI & Valuation CSV to {}",
+                    csv_path.display()
+                );
+            }
+            if let Some(json_path) = export_allometry_json {
+                match format_watershed_allometry_json(&allom_audit) {
+                    Ok(json) => {
+                        if let Err(err) = fs::write(&json_path, json) {
+                            eprintln!("Allometry JSON export error: {err}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Exported Stand Allometry, OGSI & Valuation JSON to {}",
                             json_path.display()
                         );
                     }
@@ -550,6 +603,34 @@ mod tests {
                 assert_eq!(years, 7);
                 assert_eq!(export_fire_roi_csv, Some(PathBuf::from("fire_roi.csv")));
                 assert_eq!(export_fire_roi_json, Some(PathBuf::from("fire_roi.json")));
+            }
+            other => panic!("Expected Simulate command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_parses_simulate_allometry_export_flags() {
+        let parsed = Cli::try_parse_from([
+            "canopyforge",
+            "simulate",
+            "--years",
+            "8",
+            "--export-allometry-csv",
+            "allom.csv",
+            "--export-allometry-json",
+            "allom.json",
+        ])
+        .expect("clap parses allometry export flags");
+        match parsed.command {
+            Some(Commands::Simulate {
+                years,
+                export_allometry_csv,
+                export_allometry_json,
+                ..
+            }) => {
+                assert_eq!(years, 8);
+                assert_eq!(export_allometry_csv, Some(PathBuf::from("allom.csv")));
+                assert_eq!(export_allometry_json, Some(PathBuf::from("allom.json")));
             }
             other => panic!("Expected Simulate command, got {:?}", other),
         }
